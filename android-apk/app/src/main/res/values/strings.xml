@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TTAK MOVIE RECAP</string>
+    <string name="splash_tagline">AI Movie Recap &amp; Video Dubbing Studio</string>
+    <string name="offline_title">ချိတ်ဆက်မှု ပြတ်တောက်နေပါသည်</string>
+    <string name="offline_subtitle">အင်တာနက် ချိတ်ဆက်မှုကို စစ်ဆေးပြီး ပြန်လည်ကြိုးစားပါ။</string>
+    <string name="btn_retry">ပြန်လည်ကြိုးစားမည် (Retry)</string>
+    <string name="btn_change_url">Website URL ပြောင်းမည်</string>
+</resources>

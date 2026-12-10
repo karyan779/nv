@@ -1,0 +1,1053 @@
+{
+  "schemaVersion": 1,
+  "migratedAt": 1796873806749,
+  "jobs": {
+    "dvr_mxh37m4j_6e25d2e7": {
+      "jobId": "dvr_mxh37m4j_6e25d2e7",
+      "featureId": "DUB_VIDEO_RECAP",
+      "userId": "UID-56805",
+      "status": "PAUSED",
+      "currentStage": "script",
+      "progress": 50,
+      "sourceVideoPath": "/app/applet/.data/dub_video_recap_jobs/dvr_mxh37m4j_6e25d2e7/source_video.mp4",
+      "sourceVideoName": "1000108322.mp4",
+      "localUploadId": "loc_1796878710911_4l1n68",
+      "inspection": {
+        "fileName": "1000108322.mp4",
+        "fileSizeBytes": 16798290,
+        "estimatedWorkBytes": 94424525,
+        "durationMs": 44815,
+        "width": 1080,
+        "height": 1920,
+        "rotation": 0,
+        "fps": 30,
+        "hasAudio": true,
+        "hasVideo": true,
+        "videoCodec": "h264",
+        "audioCodec": "aac",
+        "bitrateKbps": 2999
+      },
+      "transcriptStatus": "COMPLETED",
+      "scriptStyle": "translate",
+      "executionMode": "auto",
+      "sourceLanguage": "zh",
+      "scriptStatus": "PAUSED",
+      "scriptVersion": 1,
+      "script": [],
+      "storyNotes": "",
+      "characterGlossary": "",
+      "aiModelMode": "manual",
+      "selectedModelId": "gemini-4-hydrogen",
+      "activeModelId": "gemini-4-hydrogen",
+      "provider": "gemini",
+      "promptVersion": "translate-prompt-v1.0.0",
+      "directVideo": {
+        "enabled": false,
+        "uploadStatus": "idle",
+        "cleanupStatus": "none"
+      },
+      "voiceConfig": {
+        "engine": "edge_neural",
+        "voiceId": "my-MM-NilarNeural",
+        "baseRatePct": 0,
+        "pitchHz": 0,
+        "volume": 1,
+        "maxSafeSpeed": 1.28,
+        "allowOverlap": false,
+        "syllablesPerSecond": 3
+      },
+      "voiceStatus": "IDLE",
+      "voiceClips": [],
+      "editSettings": {
+        "aspectRatio": "original",
+        "fitMode": "pad",
+        "outputHD": true,
+        "mirror": false,
+        "zoom": false,
+        "burnInSubtitles": true,
+        "subtitleFontStyle": "Yati_Round",
+        "subtitleFontSize": 40,
+        "subtitlePositionY": 82,
+        "subtitleStyle": "box_black",
+        "muteOriginalAudio": false,
+        "originalAudioVolume": 0.12,
+        "narrationVolume": 1,
+        "blurEnabled": false,
+        "blurBox": {
+          "xPct": 72,
+          "yPct": 4,
+          "widthPct": 24,
+          "heightPct": 10
+        },
+        "timedBlurs": [],
+        "timedTexts": [],
+        "watermarkEnabled": false,
+        "watermarkText": "",
+        "watermarkOpacity": 75
+      },
+      "renderStatus": "IDLE",
+      "partPlan": [
+        {
+          "partIndex": 0,
+          "startMs": 0,
+          "endMs": 44815,
+          "durationMs": 44815,
+          "trimOverlapStartMs": 0,
+          "status": "IDLE",
+          "verified": false,
+          "attempts": 0,
+          "updatedAt": 1796878746481
+        }
+      ],
+      "logs": [
+        "[2026-12-10T04:59:06.481Z] Imported \"1000108322.mp4\" (1080x1920, 30fps, 44.8s, rotation=0°, audio=aac, parts=1).",
+        "[2026-12-10T04:59:07.007Z] Extracting audio track before AssemblyAI upload...",
+        "[2026-12-10T04:59:09.346Z] AssemblyAI transcript created (ID: de6659d7-4b54-41fd-a87b-5ebb1d37fbc0, model: universal-2).",
+        "[2026-12-10T04:59:12.951Z] AssemblyAI transcription complete: 15 timestamped segments detected (language: zh).",
+        "[2026-12-10T04:59:39.995Z] Saved 16 edited transcript segments.",
+        "[2026-12-10T05:02:59.330Z] Batch 1/1: repairing 4 invalid/missing IDs...",
+        "[2026-12-10T05:03:58.961Z] Recovered after restart — ready to resume from stage \"script\"."
+      ],
+      "createdAt": 1796878746481,
+      "updatedAt": 1796879038961,
+      "extractedAudioPath": "/app/applet/.data/dub_video_recap_jobs/dvr_mxh37m4j_6e25d2e7/extracted_audio.mp3",
+      "keyStatusSummary": "AssemblyAI: processing",
+      "transcriptJobExternalId": "de6659d7-4b54-41fd-a87b-5ebb1d37fbc0",
+      "transcript": {
+        "id": "de6659d7-4b54-41fd-a87b-5ebb1d37fbc0",
+        "language": "zh",
+        "durationMs": 44815,
+        "modelUsed": "universal-2",
+        "segments": [
+          {
+            "id": 0,
+            "startMs": 3220,
+            "endMs": 6060,
+            "durationMs": 2840,
+            "speaker": "A",
+            "text": "一大早 把 我 叫 到 书房 来， 什么 事 啊？",
+            "confidence": 0.997,
+            "words": [
+              {
+                "text": "一大早",
+                "startMs": 3220,
+                "endMs": 4080,
+                "confidence": 0.9998,
+                "speaker": "A"
+              },
+              {
+                "text": "把",
+                "startMs": 4080,
+                "endMs": 4220,
+                "confidence": 0.9996,
+                "speaker": "A"
+              },
+              {
+                "text": "我",
+                "startMs": 4220,
+                "endMs": 4380,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "叫",
+                "startMs": 4380,
+                "endMs": 4440,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "到",
+                "startMs": 4440,
+                "endMs": 4600,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "书房",
+                "startMs": 4600,
+                "endMs": 4900,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "来，",
+                "startMs": 4900,
+                "endMs": 5520,
+                "confidence": 0.9983,
+                "speaker": "A"
+              },
+              {
+                "text": "什么",
+                "startMs": 5520,
+                "endMs": 5620,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "事",
+                "startMs": 5620,
+                "endMs": 5880,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "啊？",
+                "startMs": 5880,
+                "endMs": 6060,
+                "confidence": 0.9726,
+                "speaker": "A"
+              }
+            ],
+            "reviewed": false,
+            "locked": false,
+            "userEdited": false
+          },
+          {
+            "id": 1,
+            "startMs": 6060,
+            "endMs": 8290,
+            "durationMs": 2230,
+            "speaker": "A",
+            "text": "秦叔， 麻烦 您 把 那口 匣子 打开。",
+            "confidence": 0.9969,
+            "words": [
+              {
+                "text": "秦叔，",
+                "startMs": 6060,
+                "endMs": 6880,
+                "confidence": 0.9806,
+                "speaker": "A"
+              },
+              {
+                "text": "麻烦",
+                "startMs": 6880,
+                "endMs": 7040,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "您",
+                "startMs": 7040,
+                "endMs": 7200,
+                "confidence": 0.9997,
+                "speaker": "A"
+              },
+              {
+                "text": "把",
+                "startMs": 7200,
+                "endMs": 7300,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "那口",
+                "startMs": 7300,
+                "endMs": 7560,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "匣子",
+                "startMs": 7560,
+                "endMs": 7840,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "打开。",
+                "startMs": 7840,
+                "endMs": 8290,
+                "confidence": 0.9978,
+                "speaker": "A"
+              }
+            ],
+            "reviewed": false,
+            "locked": false,
+            "userEdited": false
+          },
+          {
+            "id": 2,
+            "startMs": 9200,
+            "endMs": 10260,
+            "durationMs": 1060,
+            "speaker": "A",
+            "text": "又 要 看 账本？",
+            "confidence": 0.9813,
+            "words": [
+              {
+                "text": "又",
+                "startMs": 9200,
+                "endMs": 9360,
+                "confidence": 0.9999,
+                "speaker": "A"
+              },
+              {
+                "text": "要",
+                "startMs": 9360,
+                "endMs": 9600,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "看",
+                "startMs": 9600,
+                "endMs": 9740,
+                "confidence": 0.9999,
+                "speaker": "A"
+              },
+              {
+                "text": "账本？",
+                "startMs": 9740,
+                "endMs": 10260,
+                "confidence": 0.9253,
+                "speaker": "A"
+              }
+            ],
+            "reviewed": false,
+            "locked": false,
+            "userEdited": false
+          },
+          {
+            "id": 3,
+            "startMs": 10520,
+            "endMs": 12180,
+            "durationMs": 1660,
+            "speaker": "A",
+            "text": "你 前 几天 不是 看过 了 吗？",
+            "confidence": 0.9999,
+            "words": [
+              {
+                "text": "你",
+                "startMs": 10520,
+                "endMs": 10720,
+                "confidence": 0.9996,
+                "speaker": "A"
+              },
+              {
+                "text": "前",
+                "startMs": 10720,
+                "endMs": 10860,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "几天",
+                "startMs": 10860,
+                "endMs": 11120,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "不是",
+                "startMs": 11120,
+                "endMs": 11320,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "看过",
+                "startMs": 11320,
+                "endMs": 11760,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "了",
+                "startMs": 11760,
+                "endMs": 11920,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "吗？",
+                "startMs": 11920,
+                "endMs": 12180,
+                "confidence": 1,
+                "speaker": "A"
+              }
+            ],
+            "reviewed": false,
+            "locked": false,
+            "userEdited": false
+          },
+          {
+            "id": 4,
+            "startMs": 12180,
+            "endMs": 14860,
+            "durationMs": 2680,
+            "speaker": "A",
+            "text": "今天 不是 我 看， 是 想 让 秦雪 看看。",
+            "confidence": 0.9999,
+            "words": [
+              {
+                "text": "今天",
+                "startMs": 12180,
+                "endMs": 12340,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "不是",
+                "startMs": 12340,
+                "endMs": 12600,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "我",
+                "startMs": 12600,
+                "endMs": 12900,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "看，",
+                "startMs": 12900,
+                "endMs": 13480,
+                "confidence": 0.9999,
+                "speaker": "A"
+              },
+              {
+                "text": "是",
+                "startMs": 13480,
+                "endMs": 13700,
+                "confidence": 0.9999,
+                "speaker": "A"
+              },
+              {
+                "text": "想",
+                "startMs": 13700,
+                "endMs": 13820,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "让",
+                "startMs": 13820,
+                "endMs": 13940,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "秦雪",
+                "startMs": 13940,
+                "endMs": 14260,
+                "confidence": 0.9993,
+                "speaker": "A"
+              },
+              {
+                "text": "看看。",
+                "startMs": 14260,
+                "endMs": 14860,
+                "confidence": 1,
+                "speaker": "A"
+              }
+            ],
+            "reviewed": false,
+            "locked": false,
+            "userEdited": false
+          },
+          {
+            "id": 5,
+            "startMs": 16040,
+            "endMs": 17610,
+            "durationMs": 1570,
+            "speaker": "B",
+            "text": "我看那本破账干什么？",
+            "confidence": 0.9999,
+            "words": [
+              {
+                "text": "我",
+                "startMs": 16040,
+                "endMs": 16160,
+                "confidence": 0.9999,
+                "speaker": "B"
+              },
+              {
+                "text": "看",
+                "startMs": 16160,
+                "endMs": 16340,
+                "confidence": 0.9998,
+                "speaker": "B"
+              },
+              {
+                "text": "那本",
+                "startMs": 16340,
+                "endMs": 16660,
+                "confidence": 0.9998,
+                "speaker": "B"
+              },
+              {
+                "text": "破账",
+                "startMs": 16660,
+                "endMs": 16940,
+                "confidence": 1,
+                "speaker": "B"
+              },
+              {
+                "text": "干什么？",
+                "startMs": 16940,
+                "endMs": 17610,
+                "confidence": 1,
+                "speaker": "B"
+              }
+            ],
+            "reviewed": false,
+            "locked": false,
+            "userEdited": false
+          },
+          {
+            "id": 6,
+            "startMs": 17860,
+            "endMs": 19770,
+            "durationMs": 1910,
+            "speaker": "A",
+            "text": "你用手碰一下就行。",
+            "confidence": 0.9982,
+            "words": [
+              {
+                "text": "你",
+                "startMs": 17860,
+                "endMs": 17960,
+                "confidence": 0.9988,
+                "speaker": "A"
+              },
+              {
+                "text": "用",
+                "startMs": 17960,
+                "endMs": 18100,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "手",
+                "startMs": 18100,
+                "endMs": 18360,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "碰",
+                "startMs": 18360,
+                "endMs": 18620,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "一下",
+                "startMs": 18620,
+                "endMs": 18940,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "就行。",
+                "startMs": 18940,
+                "endMs": 19770,
+                "confidence": 0.9901,
+                "speaker": "A"
+              }
+            ],
+            "reviewed": false,
+            "locked": false,
+            "userEdited": false
+          },
+          {
+            "id": 7,
+            "startMs": 19940,
+            "endMs": 21140,
+            "durationMs": 1200,
+            "speaker": "B",
+            "text": "碰一下？",
+            "confidence": 0.9489,
+            "words": [
+              {
+                "text": "碰",
+                "startMs": 19940,
+                "endMs": 19980,
+                "confidence": 1,
+                "speaker": "B"
+              },
+              {
+                "text": "一下？",
+                "startMs": 19980,
+                "endMs": 21140,
+                "confidence": 0.8978,
+                "speaker": "B"
+              }
+            ],
+            "reviewed": false,
+            "locked": false,
+            "userEdited": false
+          },
+          {
+            "id": 8,
+            "startMs": 21140,
+            "endMs": 24743,
+            "durationMs": 3603,
+            "speaker": "A",
+            "text": "你把手放上去，有什么感觉就照实说。什么感觉？",
+            "confidence": 0.9999,
+            "words": [
+              {
+                "text": "你",
+                "startMs": 21140,
+                "endMs": 21280,
+                "confidence": 0.9996,
+                "speaker": "A"
+              },
+              {
+                "text": "把手",
+                "startMs": 21280,
+                "endMs": 21700,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "放上去，",
+                "startMs": 21700,
+                "endMs": 23040,
+                "confidence": 0.9999,
+                "speaker": "A"
+              },
+              {
+                "text": "有",
+                "startMs": 23040,
+                "endMs": 23180,
+                "confidence": 0.9998,
+                "speaker": "A"
+              },
+              {
+                "text": "什么",
+                "startMs": 23180,
+                "endMs": 23360,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "感觉",
+                "startMs": 23360,
+                "endMs": 23720,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "就",
+                "startMs": 23720,
+                "endMs": 23880,
+                "confidence": 0.9999,
+                "speaker": "A"
+              },
+              {
+                "text": "照实",
+                "startMs": 23880,
+                "endMs": 24220,
+                "confidence": 0.9999,
+                "speaker": "A"
+              },
+              {
+                "text": "说。",
+                "startMs": 24220,
+                "endMs": 24620,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "什么",
+                "startMs": 26530,
+                "endMs": 26980,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "感觉？",
+                "startMs": 26980,
+                "endMs": 28345,
+                "confidence": 0.9998,
+                "speaker": "A"
+              }
+            ],
+            "reviewed": false,
+            "locked": false,
+            "userEdited": true
+          },
+          {
+            "id": 9,
+            "startMs": 24743,
+            "endMs": 28345,
+            "durationMs": 3602,
+            "speaker": "A",
+            "text": "你把手放上去，有什么感觉就照实说。什么感觉？",
+            "confidence": 0.9999,
+            "words": [
+              {
+                "text": "你",
+                "startMs": 21140,
+                "endMs": 21280,
+                "confidence": 0.9996,
+                "speaker": "A"
+              },
+              {
+                "text": "把手",
+                "startMs": 21280,
+                "endMs": 21700,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "放上去，",
+                "startMs": 21700,
+                "endMs": 23040,
+                "confidence": 0.9999,
+                "speaker": "A"
+              },
+              {
+                "text": "有",
+                "startMs": 23040,
+                "endMs": 23180,
+                "confidence": 0.9998,
+                "speaker": "A"
+              },
+              {
+                "text": "什么",
+                "startMs": 23180,
+                "endMs": 23360,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "感觉",
+                "startMs": 23360,
+                "endMs": 23720,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "就",
+                "startMs": 23720,
+                "endMs": 23880,
+                "confidence": 0.9999,
+                "speaker": "A"
+              },
+              {
+                "text": "照实",
+                "startMs": 23880,
+                "endMs": 24220,
+                "confidence": 0.9999,
+                "speaker": "A"
+              },
+              {
+                "text": "说。",
+                "startMs": 24220,
+                "endMs": 24620,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "什么",
+                "startMs": 26530,
+                "endMs": 26980,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "感觉？",
+                "startMs": 26980,
+                "endMs": 28345,
+                "confidence": 0.9998,
+                "speaker": "A"
+              }
+            ],
+            "reviewed": false,
+            "locked": false,
+            "userEdited": true
+          },
+          {
+            "id": 10,
+            "startMs": 29500,
+            "endMs": 32060,
+            "durationMs": 2560,
+            "speaker": "B",
+            "text": "没什么感觉，",
+            "confidence": 0.9813,
+            "words": [
+              {
+                "text": "没什么",
+                "startMs": 29500,
+                "endMs": 29720,
+                "confidence": 0.9999,
+                "speaker": "B"
+              },
+              {
+                "text": "感觉，",
+                "startMs": 29720,
+                "endMs": 32060,
+                "confidence": 0.9627,
+                "speaker": "B"
+              }
+            ],
+            "reviewed": false,
+            "locked": false,
+            "userEdited": false
+          },
+          {
+            "id": 11,
+            "startMs": 32060,
+            "endMs": 32980,
+            "durationMs": 920,
+            "speaker": "A",
+            "text": "一点都没有。",
+            "confidence": 0.961,
+            "words": [
+              {
+                "text": "一点",
+                "startMs": 32060,
+                "endMs": 32120,
+                "confidence": 0.9254,
+                "speaker": "A"
+              },
+              {
+                "text": "都",
+                "startMs": 32120,
+                "endMs": 32380,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "没有。",
+                "startMs": 32380,
+                "endMs": 32980,
+                "confidence": 0.9576,
+                "speaker": "A"
+              }
+            ],
+            "reviewed": false,
+            "locked": false,
+            "userEdited": false
+          },
+          {
+            "id": 12,
+            "startMs": 33080,
+            "endMs": 34830,
+            "durationMs": 1750,
+            "speaker": "B",
+            "text": "凉的，就是一本书。",
+            "confidence": 0.8572,
+            "words": [
+              {
+                "text": "凉",
+                "startMs": 33080,
+                "endMs": 33160,
+                "confidence": 1,
+                "speaker": "B"
+              },
+              {
+                "text": "的，",
+                "startMs": 33160,
+                "endMs": 33920,
+                "confidence": 0.7622,
+                "speaker": "B"
+              },
+              {
+                "text": "就是",
+                "startMs": 33920,
+                "endMs": 34080,
+                "confidence": 0.5244,
+                "speaker": "B"
+              },
+              {
+                "text": "一",
+                "startMs": 34080,
+                "endMs": 34260,
+                "confidence": 0.9998,
+                "speaker": "B"
+              },
+              {
+                "text": "本书。",
+                "startMs": 34260,
+                "endMs": 34830,
+                "confidence": 0.9994,
+                "speaker": "B"
+              }
+            ],
+            "reviewed": false,
+            "locked": false,
+            "userEdited": false
+          },
+          {
+            "id": 13,
+            "startMs": 35340,
+            "endMs": 37700,
+            "durationMs": 2360,
+            "speaker": "A",
+            "text": "首先别拿开，再等一会儿。",
+            "confidence": 0.9934,
+            "words": [
+              {
+                "text": "首先",
+                "startMs": 35340,
+                "endMs": 35540,
+                "confidence": 0.9955,
+                "speaker": "A"
+              },
+              {
+                "text": "别拿开，",
+                "startMs": 35540,
+                "endMs": 36720,
+                "confidence": 0.9718,
+                "speaker": "A"
+              },
+              {
+                "text": "再",
+                "startMs": 36720,
+                "endMs": 36900,
+                "confidence": 0.9997,
+                "speaker": "A"
+              },
+              {
+                "text": "等",
+                "startMs": 36900,
+                "endMs": 37060,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "一会儿。",
+                "startMs": 37060,
+                "endMs": 37700,
+                "confidence": 0.9998,
+                "speaker": "A"
+              }
+            ],
+            "reviewed": false,
+            "locked": false,
+            "userEdited": false
+          },
+          {
+            "id": 14,
+            "startMs": 37720,
+            "endMs": 38810,
+            "durationMs": 1090,
+            "speaker": "B",
+            "text": "我都说了没有？",
+            "confidence": 0.9587,
+            "words": [
+              {
+                "text": "我",
+                "startMs": 37720,
+                "endMs": 37820,
+                "confidence": 0.9991,
+                "speaker": "B"
+              },
+              {
+                "text": "都",
+                "startMs": 37820,
+                "endMs": 38000,
+                "confidence": 1,
+                "speaker": "B"
+              },
+              {
+                "text": "说",
+                "startMs": 38000,
+                "endMs": 38160,
+                "confidence": 1,
+                "speaker": "B"
+              },
+              {
+                "text": "了",
+                "startMs": 38160,
+                "endMs": 38360,
+                "confidence": 1,
+                "speaker": "B"
+              },
+              {
+                "text": "没有？",
+                "startMs": 38360,
+                "endMs": 38810,
+                "confidence": 0.7946,
+                "speaker": "B"
+              }
+            ],
+            "reviewed": false,
+            "locked": false,
+            "userEdited": false
+          },
+          {
+            "id": 15,
+            "startMs": 39780,
+            "endMs": 43390,
+            "durationMs": 3610,
+            "speaker": "A",
+            "text": "秦叔，这本不是您家那本。你说什么？",
+            "confidence": 0.9705,
+            "words": [
+              {
+                "text": "秦叔，",
+                "startMs": 39780,
+                "endMs": 41120,
+                "confidence": 0.7996,
+                "speaker": "A"
+              },
+              {
+                "text": "这本",
+                "startMs": 41120,
+                "endMs": 41460,
+                "confidence": 0.9997,
+                "speaker": "A"
+              },
+              {
+                "text": "不是",
+                "startMs": 41460,
+                "endMs": 41720,
+                "confidence": 1,
+                "speaker": "A"
+              },
+              {
+                "text": "您",
+                "startMs": 41720,
+                "endMs": 41920,
+                "confidence": 0.998,
+                "speaker": "A"
+              },
+              {
+                "text": "家",
+                "startMs": 41920,
+                "endMs": 42060,
+                "confidence": 0.9999,
+                "speaker": "A"
+              },
+              {
+                "text": "那本。",
+                "startMs": 42060,
+                "endMs": 42670,
+                "confidence": 0.9891,
+                "speaker": "A"
+              },
+              {
+                "text": "你说",
+                "startMs": 42700,
+                "endMs": 42940,
+                "confidence": 0.9782,
+                "speaker": "A"
+              },
+              {
+                "text": "什么？",
+                "startMs": 42940,
+                "endMs": 43390,
+                "confidence": 0.9997,
+                "speaker": "A"
+              }
+            ],
+            "reviewed": false,
+            "locked": false,
+            "userEdited": false
+          }
+        ]
+      },
+      "lastGeneratedPrompt": "You are a professional dubbing translator for movie-recap narration.\nTranslate zh subtitles into natural SPOKEN Burmese.\nUse Myanmar script only: no English, no romanization, no explanations.\n\nBEFORE TRANSLATING, do this analysis silently:\n\n1. Read ALL the lines from first to last.\n2. Work out the genre, what the story is about, who each character is, each character's role and relationship, and how each one speaks.\n3. The subtitles come from speech recognition. There may be spaces between characters, split words, wrong names, or misheard words. Correct obvious mistakes using the story context.\n4. Keep every character name consistent across all lines.\n\nThen translate every line using that understanding.\nDo not output the analysis. Output only valid JSON.\n\nHOW TO TRANSLATE:\n\n1. Translate meaning, not source word order.\n2. Write the way a native Burmese storyteller would speak.\n3. Use natural Burmese sentence order with the verb at the end.\n4. Match character voice and relationship.\n5. Keep threats threatening, jokes funny, urgency urgent, and emotion natural.\n6. Use particles such as လေ, ပေါ့, တော့, and နော် only where a native speaker would use them.\n7. Translate idioms and slang by meaning in context.\n8. Each line has a Duration. The Burmese must be speakable within that duration.\n9. Use approximately 3 syllables per second.\n10. Shorten wording when necessary, but do not remove essential meaning.\n\nSTRICT RULES:\n\n- Return exactly one item per input ID.\n- Keep the same IDs and the same order.\n- Never merge lines.\n- Never move content from one ID to another.\n- Never return an empty line.\n- Never repeat the same sentence in two IDs.\n- Return valid JSON only.\n- Return no notes, markdown, or code fences.\n\nOUTPUT:\n{\"translations\":[{\"id\":0,\"text\":\"...\"},{\"id\":1,\"text\":\"...\"}]}\n\nLINES:\nID: 0 | Duration: 2.8s | Text: \"一大早 把 我 叫 到 书房 来， 什么 事 啊？\"\nID: 1 | Duration: 2.2s | Text: \"秦叔， 麻烦 您 把 那口 匣子 打开。\"\nID: 2 | Duration: 1.1s | Text: \"又 要 看 账本？\"\nID: 3 | Duration: 1.7s | Text: \"你 前 几天 不是 看过 了 吗？\"\nID: 4 | Duration: 2.7s | Text: \"今天 不是 我 看， 是 想 让 秦雪 看看。\"\nID: 5 | Duration: 1.6s | Text: \"我看那本破账干什么？\"\nID: 6 | Duration: 1.9s | Text: \"你用手碰一下就行。\"\nID: 7 | Duration: 1.2s | Text: \"碰一下？\"\nID: 8 | Duration: 3.6s | Text: \"你把手放上去，有什么感觉就照实说。什么感觉？\"\nID: 9 | Duration: 3.6s | Text: \"你把手放上去，有什么感觉就照实说。什么感觉？\"\nID: 10 | Duration: 2.6s | Text: \"没什么感觉，\"\nID: 11 | Duration: 0.9s | Text: \"一点都没有。\"\nID: 12 | Duration: 1.8s | Text: \"凉的，就是一本书。\"\nID: 13 | Duration: 2.4s | Text: \"首先别拿开，再等一会儿。\"\nID: 14 | Duration: 1.1s | Text: \"我都说了没有？\"\nID: 15 | Duration: 3.6s | Text: \"秦叔，这本不是您家那本。你说什么？\"",
+      "activeKeyId": "gem_mxh0n8no_fe38db",
+      "activeKeyMasked": "AQ.A••••pcjA"
+    }
+  }
+}

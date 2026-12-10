@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Cinema Clapper / Frame Outer Ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F59E0B"
+        android:strokeWidth="4"
+        android:pathData="M28,28 L80,28 A6,6 0 0,1 86,34 L86,74 A6,6 0 0,1 80,80 L28,80 A6,6 0 0,1 22,74 L22,34 A6,6 0 0,1 28,28 Z" />
+    <!-- Film Sprocket Top Accents in Jade -->
+    <path
+        android:fillColor="#2DD4BF"
+        android:pathData="M31,34h8v5h-8zM44,34h8v5h-8zM57,34h8v5h-8zM70,34h7v5h-7z" />
+    <!-- Signature Warm Amber Play Triangle -->
+    <path
+        android:fillColor="#FBBF24"
+        android:pathData="M45,45 L68,57 L45,69 Z" />
+</vector>

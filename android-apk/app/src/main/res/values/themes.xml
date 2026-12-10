@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.TTAKMovieRecap" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/ttak_amber_primary</item>
+        <item name="colorPrimaryVariant">@color/ttak_amber_bright</item>
+        <item name="colorOnPrimary">@color/ttak_obsidian_bg</item>
+        <item name="colorSecondary">@color/ttak_jade_accent</item>
+        <item name="android:windowBackground">@color/ttak_obsidian_bg</item>
+        <item name="android:statusBarColor">@color/ttak_obsidian_bg</item>
+        <item name="android:navigationBarColor">@color/ttak_obsidian_bg</item>
+    </style>
+
+    <style name="Theme.TTAKMovieRecap.Dialog" parent="ThemeOverlay.MaterialComponents.Dark.ActionBar">
+        <item name="android:background">@color/ttak_obsidian_surface</item>
+        <item name="android:textColorPrimary">@color/ttak_ivory_text</item>
+        <item name="android:textColorSecondary">@color/ttak_muted_text</item>
+        <item name="colorAccent">@color/ttak_amber_primary</item>
+    </style>
+</resources>

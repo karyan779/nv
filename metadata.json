@@ -1,0 +1,8 @@
+{
+  "name": "PEOH",
+  "description": "AI-powered movie recap studio, Burmese \u0026 multilingual video dubbing, on-device WebCodecs/Canvas subtitle and watermark blur editor, and automated script prompt engine.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

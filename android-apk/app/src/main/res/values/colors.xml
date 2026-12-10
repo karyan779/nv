@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ttak_obsidian_bg">#0B0F19</color>
+    <color name="ttak_obsidian_surface">#131A2A</color>
+    <color name="ttak_obsidian_border">#253047</color>
+    <color name="ttak_amber_primary">#F59E0B</color>
+    <color name="ttak_amber_bright">#FBBF24</color>
+    <color name="ttak_jade_accent">#2DD4BF</color>
+    <color name="ttak_ivory_text">#F8FAFC</color>
+    <color name="ttak_muted_text">#94A3B8</color>
+</resources>
