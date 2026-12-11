@@ -109,6 +109,35 @@ async function processLogoFileToSquarePng(file: File): Promise<string> {
   });
 }
 
+async function processIntroThumbnailToJpeg(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Failed to read thumbnail image'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Invalid image file'));
+      img.onload = () => {
+        const maxSide = 1280;
+        const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+        const outW = Math.max(2, Math.round((img.width * scale) / 2) * 2);
+        const outH = Math.max(2, Math.round((img.height * scale) / 2) * 2);
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Canvas not supported'));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, outW, outH);
+        resolve(canvas.toDataURL('image/jpeg', 0.86));
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 const CompactNineGridPicker: React.FC<{
   value: BrandGridPos;
   onChange: (pos: BrandGridPos) => void;
@@ -216,7 +245,9 @@ export const DubVideoEditStudio: React.FC<DubVideoEditStudioProps> = ({
   const [externalSeekRequest, setExternalSeekRequest] = useState<{ sec: number; seq: number } | null>(
     null
   );
+  const [showThumbPreviewOnStage, setShowThumbPreviewOnStage] = useState<boolean>(false);
   const logoFileInputRef = useRef<HTMLInputElement | null>(null);
+  const introThumbInputRef = useRef<HTMLInputElement | null>(null);
 
   const effectiveDuration = Math.max(
     1,
@@ -277,6 +308,14 @@ export const DubVideoEditStudio: React.FC<DubVideoEditStudioProps> = ({
       ...(editSettings.brandLogo || {})
     }),
     [editSettings.brandLogo]
+  );
+
+  const introThumbnail = useMemo(
+    () => ({
+      ...(DEFAULT_DUB_EDIT_SETTINGS.introThumbnail!),
+      ...(editSettings.introThumbnail || {})
+    }),
+    [editSettings.introThumbnail]
   );
 
   // Convert DubEditSettings -> DeepRecapEditConfig for CanvasVideoEditor & CopyrightTimedOverlaysPanel
@@ -422,6 +461,29 @@ export const DubVideoEditStudio: React.FC<DubVideoEditStudioProps> = ({
             </span>
           </div>
           <div className="flex items-center gap-2">
+            {introThumbnail.enabled && introThumbnail.dataUrl && (
+              <button
+                type="button"
+                onClick={() => {
+                  playUiSound('tap');
+                  setShowThumbPreviewOnStage((v) => !v);
+                }}
+                data-testid="dub-edit-toggle-thumb-preview"
+                className={`min-h-[32px] whitespace-nowrap rounded-lg border px-2.5 text-[11px] font-bold transition-colors cursor-pointer ${
+                  showThumbPreviewOnStage
+                    ? 'border-teal-500 bg-teal-600 text-white'
+                    : 'border-stone-200 dark:border-slate-700 bg-stone-50 dark:bg-[#151C26] text-stone-700 dark:text-slate-200 hover:border-teal-500/60'
+                }`}
+              >
+                {showThumbPreviewOnStage
+                  ? isMy
+                    ? '✓ Video ပြန်ကြည့်'
+                    : '✓ Show Video'
+                  : isMy
+                    ? 'Thumbnail ကြည့်'
+                    : 'Preview Cover'}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -444,6 +506,41 @@ export const DubVideoEditStudio: React.FC<DubVideoEditStudioProps> = ({
             </button>
           </div>
         </div>
+
+        {showThumbPreviewOnStage && introThumbnail.enabled && introThumbnail.dataUrl ? (
+          <div className="relative overflow-hidden rounded-xl border border-teal-500/40 bg-black flex items-center justify-center min-h-[260px] max-h-[420px]">
+            <div
+              className={`relative overflow-hidden bg-black flex items-center justify-center ${
+                editSettings.aspectRatio === '9:16'
+                  ? 'aspect-[9/16] h-[380px]'
+                  : editSettings.aspectRatio === '4:5'
+                    ? 'aspect-[4/5] h-[360px]'
+                    : editSettings.aspectRatio === '1:1'
+                      ? 'aspect-square h-[340px]'
+                      : 'aspect-video w-full'
+              }`}
+            >
+              {introThumbnail.fitMode === 'contain' && (
+                <img
+                  src={introThumbnail.dataUrl}
+                  alt=""
+                  aria-hidden="true"
+                  className="absolute inset-0 h-full w-full object-cover blur-lg scale-110 opacity-65"
+                />
+              )}
+              <img
+                src={introThumbnail.dataUrl}
+                alt="Intro Thumbnail Preview"
+                className={`relative z-10 h-full w-full ${
+                  introThumbnail.fitMode === 'contain' ? 'object-contain' : 'object-cover'
+                }`}
+              />
+              <span className="absolute top-2.5 left-2.5 z-20 rounded-md bg-black/75 px-2 py-0.5 font-mono text-[10px] font-bold text-teal-300">
+                0:00 INTRO THUMBNAIL · {introThumbnail.durationSec.toFixed(1)}s
+              </span>
+            </div>
+          </div>
+        ) : null}
 
         <CanvasVideoEditor
           videoFileUrl={videoFileUrl}
@@ -578,9 +675,19 @@ export const DubVideoEditStudio: React.FC<DubVideoEditStudioProps> = ({
                 value={editSettings.aspectRatio}
                 onChange={(e) => {
                   playUiSound('select');
+                  const nextRatio = e.target.value as AspectRatioMode;
                   onChangeEditSettings((prev) => ({
                     ...prev,
-                    aspectRatio: e.target.value as AspectRatioMode
+                    aspectRatio: nextRatio,
+                    // Re-center and calibrate subtitle size/Y per ratio so captions fill cleanly without border overflow
+                    subtitlePositionX: 50,
+                    subtitlePositionY: Math.max(16, Math.min(82, prev.subtitlePositionY ?? 82)),
+                    subtitleFontSize:
+                      nextRatio === '16:9'
+                        ? Math.min(44, prev.subtitleFontSize || 40)
+                        : nextRatio === '1:1'
+                          ? Math.min(46, prev.subtitleFontSize || 40)
+                          : prev.subtitleFontSize || 40
                   }));
                 }}
                 className="h-10 w-full rounded-xl border border-stone-200/90 bg-white px-3 text-xs font-medium text-stone-900 outline-none focus:border-amber-500 cursor-pointer dark:border-slate-700/80 dark:bg-[#151C26] dark:text-white"
@@ -591,6 +698,212 @@ export const DubVideoEditStudio: React.FC<DubVideoEditStudioProps> = ({
                 <option value="1:1">1:1 (Square)</option>
                 <option value="16:9">16:9 (Landscape / YouTube)</option>
               </select>
+              <p className="text-[10.5px] leading-relaxed text-stone-500 dark:text-slate-400">
+                {isMy
+                  ? 'Ratio ပြောင်းတိုင်း စာတန်းထိုးကို ဗီဒီယိုဘောင်အတွင်း အပြည့်အဝ ဘောင်မကျော်အောင် အလိုလိုချိန်ညှိပေးပါတယ်။'
+                  : 'Subtitles automatically fit cleanly inside the selected ratio frame with zero border overflow.'}
+              </p>
+            </div>
+
+            {/* Intro Thumbnail (Prepended at 0:00 of Video) */}
+            <div
+              data-testid="dub-edit-intro-thumb-section"
+              className="flex flex-col gap-2.5 border-t border-stone-200/70 pt-3 dark:border-slate-800"
+            >
+              <input
+                ref={introThumbInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
+                className="hidden"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!file) return;
+                  try {
+                    const dataUrl = await processIntroThumbnailToJpeg(file);
+                    playUiSound('success');
+                    onChangeEditSettings((prev) => ({
+                      ...prev,
+                      introThumbnail: {
+                        ...(prev.introThumbnail || DEFAULT_DUB_EDIT_SETTINGS.introThumbnail!),
+                        enabled: true,
+                        dataUrl
+                      }
+                    }));
+                  } catch {
+                    playUiSound('blocked');
+                  }
+                }}
+              />
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <ImageIcon className="size-3.5 text-teal-500 shrink-0" />
+                  <div className="min-w-0">
+                    <span className="block text-xs font-semibold text-stone-800 dark:text-slate-200 truncate">
+                      {isMy ? 'Video ရှေ့ဆုံး Thumbnail ထည့်မည်' : 'Intro Thumbnail (0:00 Cover)'}
+                    </span>
+                    <span className="block text-[10px] text-stone-400 dark:text-slate-500 truncate">
+                      {isMy
+                        ? 'ဗီဒီယိုစစချင်း 0:00 မှာ Cover ပုံထည့်ပေးမည်'
+                        : 'Prepends cover image at 0:00 without drifting voice sync'}
+                    </span>
+                  </div>
+                </div>
+                <StudioSwitch
+                  ariaLabel="Intro Thumbnail"
+                  testId="dub-edit-intro-thumb-switch"
+                  disabled={disabled}
+                  checked={Boolean(introThumbnail.enabled)}
+                  onCheckedChange={(checked) => {
+                    onChangeEditSettings((prev) => ({
+                      ...prev,
+                      introThumbnail: {
+                        ...(prev.introThumbnail || DEFAULT_DUB_EDIT_SETTINGS.introThumbnail!),
+                        enabled: checked
+                      }
+                    }));
+                    if (!checked) setShowThumbPreviewOnStage(false);
+                  }}
+                />
+              </div>
+
+              {introThumbnail.enabled && (
+                <div className="space-y-2.5 rounded-xl border border-stone-200/80 dark:border-slate-800 bg-stone-50/70 dark:bg-[#0D1117] p-2.5">
+                  <div className="flex items-center gap-2.5">
+                    {introThumbnail.dataUrl ? (
+                      <img
+                        src={introThumbnail.dataUrl}
+                        alt="Intro Thumbnail"
+                        className="h-14 w-20 shrink-0 rounded-lg border border-stone-200 dark:border-slate-700 object-cover bg-black"
+                      />
+                    ) : (
+                      <div className="flex h-14 w-20 shrink-0 items-center justify-center rounded-lg border border-dashed border-stone-300 dark:border-slate-700 bg-white dark:bg-[#151C26] text-stone-400">
+                        <ImageIcon className="size-5" />
+                      </div>
+                    )}
+                    <div className="flex flex-1 flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={disabled}
+                        data-testid="dub-edit-intro-thumb-upload-btn"
+                        onClick={() => introThumbInputRef.current?.click()}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 px-2.5 text-[11px] font-bold text-slate-950 cursor-pointer disabled:opacity-50"
+                      >
+                        <ImageIcon className="size-3.5" />
+                        <span>
+                          {introThumbnail.dataUrl
+                            ? isMy
+                              ? 'ပုံပြောင်းမည်'
+                              : 'Change Image'
+                            : isMy
+                              ? 'Thumbnail ပုံရွေးမည်'
+                              : 'Upload Thumbnail'}
+                        </span>
+                      </button>
+                      {introThumbnail.dataUrl && (
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => {
+                            setShowThumbPreviewOnStage(false);
+                            onChangeEditSettings((prev) => ({
+                              ...prev,
+                              introThumbnail: {
+                                ...(prev.introThumbnail || DEFAULT_DUB_EDIT_SETTINGS.introThumbnail!),
+                                dataUrl: undefined,
+                                enabled: false
+                              }
+                            }));
+                          }}
+                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-red-500/30 px-2 text-[11px] font-semibold text-red-600 dark:text-red-400 hover:bg-red-500/10 cursor-pointer"
+                        >
+                          <Trash2 className="size-3" />
+                          <span>{isMy ? 'ဖျက်' : 'Remove'}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Thumbnail Duration Selector */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10.5px]">
+                      <span className="text-stone-500 dark:text-slate-400">
+                        {isMy ? 'Thumbnail ပြချိန်' : 'Display Duration'}
+                      </span>
+                      <span className="font-mono font-semibold tabular-nums text-stone-900 dark:text-white">
+                        {(introThumbnail.durationSec ?? 1.5).toFixed(1)}s
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-5 gap-1">
+                      {[0.2, 1.0, 1.5, 2.0, 3.0].map((sec) => {
+                        const active = Math.abs((introThumbnail.durationSec ?? 1.5) - sec) < 0.05;
+                        return (
+                          <button
+                            key={sec}
+                            type="button"
+                            disabled={disabled}
+                            onClick={() => {
+                              playUiSound('select');
+                              onChangeEditSettings((prev) => ({
+                                ...prev,
+                                introThumbnail: {
+                                  ...(prev.introThumbnail || DEFAULT_DUB_EDIT_SETTINGS.introThumbnail!),
+                                  durationSec: sec
+                                }
+                              }));
+                            }}
+                            className={`h-7 rounded-lg text-[10px] font-bold tabular-nums transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-amber-500 text-slate-950'
+                                : 'border border-stone-200 dark:border-slate-700 bg-white dark:bg-[#151C26] text-stone-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {sec === 0.2 ? '0.2s' : `${sec}s`}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Thumbnail Fit Mode */}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10.5px] text-stone-500 dark:text-slate-400">
+                      {isMy ? 'ပုံအနေအထား' : 'Thumbnail Fit'}
+                    </span>
+                    <div className="inline-flex rounded-lg border border-stone-200/80 bg-white p-0.5 dark:border-slate-700 dark:bg-[#151C26]">
+                      {(
+                        [
+                          { id: 'cover', label: isMy ? 'ဘောင်အပြည့်' : 'Fill' },
+                          { id: 'contain', label: isMy ? 'ပုံအပြည့် (Blur BG)' : 'Fit' }
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => {
+                            playUiSound('select');
+                            onChangeEditSettings((prev) => ({
+                              ...prev,
+                              introThumbnail: {
+                                ...(prev.introThumbnail || DEFAULT_DUB_EDIT_SETTINGS.introThumbnail!),
+                                fitMode: opt.id
+                              }
+                            }));
+                          }}
+                          className={`rounded-md px-2 py-0.5 text-[10px] font-semibold transition-colors cursor-pointer ${
+                            (introThumbnail.fitMode || 'cover') === opt.id
+                              ? 'bg-amber-500 text-slate-950 font-bold'
+                              : 'text-stone-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Fit Mode, Position, Focus & Frame Zoom */}

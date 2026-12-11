@@ -52,6 +52,7 @@ import {
   splitSubtitleTimelineItems,
   buildSubtitleAssText,
   buildOriginalRecapVideoEditFilters,
+  resolveVideoEditContentRect,
   resolveSafeRenderOutputFps,
   resolveSafeWorkingDimensions,
   resolveFfmpegRenderSpeedProfile,
@@ -2666,7 +2667,16 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
       probe.height,
       renderCfg.editSettings
     );
-    const subMaxChars = outputEditPlan.outH > outputEditPlan.outW ? 74 : 84;
+    const subContentRect = resolveVideoEditContentRect(
+      probe.width,
+      probe.height,
+      renderCfg.editSettings,
+      outputEditPlan.outW,
+      outputEditPlan.outH
+    );
+    const effSubW = subContentRect ? subContentRect.width : outputEditPlan.outW;
+    const effSubH = subContentRect ? subContentRect.height : outputEditPlan.outH;
+    const subMaxChars = effSubH > effSubW ? 74 : 84;
     const subFontSizePx =
       typeof renderCfg.editSettings?.subtitleFontSize === 'number' &&
       Number.isFinite(renderCfg.editSettings.subtitleFontSize)
@@ -2675,27 +2685,17 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
             Math.round(
               Math.max(12, Math.min(72, renderCfg.editSettings.subtitleFontSize)) *
                 0.88 *
-                ((outputEditPlan.outW <= outputEditPlan.outH
-                  ? outputEditPlan.outW
-                  : Math.round(outputEditPlan.outH * 1.15)) /
-                  540)
+                ((effSubW <= effSubH ? effSubW : Math.round(effSubH * 1.15)) / 540)
             )
           )
         : Math.max(
             12,
-            Math.round(
-              40 *
-                0.88 *
-                ((outputEditPlan.outW <= outputEditPlan.outH
-                  ? outputEditPlan.outW
-                  : Math.round(outputEditPlan.outH * 1.15)) /
-                  540)
-            )
+            Math.round(40 * 0.88 * ((effSubW <= effSubH ? effSubW : Math.round(effSubH * 1.15)) / 540))
           );
-    const subMarginH = Math.max(24, Math.round(outputEditPlan.outW * 0.06));
+    const subMarginH = Math.max(20, Math.round(effSubW * 0.06));
     const subMaxVisualChars = computeMaxVisualCharsForFrame(
-      outputEditPlan.outW,
-      outputEditPlan.outH,
+      effSubW,
+      effSubH,
       subFontSizePx,
       subMarginH,
       renderCfg.editSettings?.subtitleStyle !== 'outline_black'
@@ -2778,6 +2778,7 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
             totalDurationSec: isOriginalMode
               ? Math.max(assembled.durationSec, probe.durationSec)
               : assembled.durationSec,
+            contentRect: subContentRect,
             measureBoxes: measureOriginalRecapCueBoxesWithPango
           }
         );

@@ -101,6 +101,14 @@ export const DubVoiceSelectorPanel: React.FC<DubVoiceSelectorPanelProps> = ({
         throw new Error(data?.error || 'Voice preview unavailable right now.');
       }
 
+      if (voice.tier === 'pro' && data.used_pro_voice === false) {
+        setPreviewErr(
+          isMy
+            ? 'Pro AI Voice အတွက် Gemini API Key မရှိသေးတာ (သို့) Quota ပြည့်နေတာကြောင့် ရိုးရိုးအသံဖြင့် ယာယီဖွင့်ပြထားပါသည်။ Settings တွင် Gemini Key ထည့်ပေးပါ။'
+            : 'Pro AI Voice fell back to standard voice (add a Gemini API Key in Settings or check quota).'
+        );
+      }
+
       const audioSrc = data.audio_base64.startsWith('data:')
         ? data.audio_base64
         : `data:audio/wav;base64,${data.audio_base64}`;

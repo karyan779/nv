@@ -75,7 +75,7 @@ export function getDefaultDubGeminiModelId(): string {
   if (configured && list.some((m) => m.id === configured)) {
     return configured;
   }
-  return list[0]?.id || 'gemini-4-hydrogen';
+  return list[0]?.id || 'gemini-3.1-flash-lite';
 }
 
 function classifyGeminiError(err: unknown): {
@@ -84,6 +84,7 @@ function classifyGeminiError(err: unknown): {
   isDailyQuota: boolean;
   isModelNotFound: boolean;
   isSchemaRejected: boolean;
+  isServerOverload: boolean;
   isTimeout: boolean;
   isRetryable: boolean;
   retryAfterMs: number;
@@ -131,10 +132,14 @@ function classifyGeminiError(err: unknown): {
     lower.includes('responsemimetype') ||
     lower.includes('controlled generation');
 
-  const isTransient =
+  const isServerOverload =
     /(?:^|[^\d])(500|502|503|504)(?:$|[^\d])/.test(lower) ||
     lower.includes('unavailable') ||
-    lower.includes('overloaded') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded');
+
+  const isTransient =
+    isServerOverload ||
     lower.includes('deadline') ||
     lower.includes('timeout') ||
     lower.includes('timed out') ||
@@ -161,6 +166,7 @@ function classifyGeminiError(err: unknown): {
     isDailyQuota,
     isModelNotFound,
     isSchemaRejected,
+    isServerOverload,
     isTimeout,
     isRetryable: isQuota || isModelNotFound || isTransient,
     retryAfterMs,
@@ -494,185 +500,209 @@ export async function executeDubGeminiCall(
     lastModelId = modelId;
     let modelNotFound = false;
     let modelTimedOut = false;
+    let modelServerOverloaded = false;
+    const manualMaxPasses = options.aiModelMode === 'manual' ? 3 : 1;
 
-    for (const keyCandidate of keys) {
-      if (options.signal?.aborted) {
-        throw new Error('Gemini script generation was cancelled.');
-      }
-
-      for (let jmIdx = 0; jmIdx < jsonModes.length; jmIdx++) {
-        const jsonMode = jsonModes[jmIdx];
-        attemptCount += 1;
-        try {
-          options.onAttempt?.({
-            modelId,
-            modelIndex: mIdx,
-            totalModels: models.length,
-            keyMasked: keyCandidate.maskedKey,
-            jsonMode,
-            attemptCount
-          });
-        } catch {}
-
-        let timer: ReturnType<typeof setTimeout> | null = null;
-        try {
-          let rawText: string;
-          if (options.invokeModelFn) {
-            rawText = await options.invokeModelFn({
-              apiKey: keyCandidate.apiKey,
-              modelId,
-              prompt: options.prompt,
-              jsonMode,
-              directVideoFile: options.directVideoFile
-            });
-          } else {
-            const ai = createGeminiClient(keyCandidate.apiKey);
-            const contents = options.directVideoFile?.fileUri
-              ? {
-                  parts: [
-                    {
-                      fileData: {
-                        fileUri: options.directVideoFile.fileUri,
-                        mimeType: options.directVideoFile.mimeType || 'video/mp4'
-                      }
-                    },
-                    { text: options.prompt }
-                  ]
-                }
-              : options.prompt;
-
-            const supportsThinkingLow =
-              modelId === 'gemini-4-hydrogen' ||
-              modelId === 'gemini-4-argon' ||
-              modelId === 'gemini-3.1-flash-lite' ||
-              modelId === 'gemini-3.8-flash';
-
-            const config: Record<string, unknown> = {
-              ...(supportsThinkingLow ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {})
-            };
-            if (jsonMode === 'schema') {
-              config.responseMimeType = 'application/json';
-              config.responseSchema = TRANSLATIONS_RESPONSE_SCHEMA;
-            } else if (jsonMode === 'mime') {
-              config.responseMimeType = 'application/json';
-            }
-
-            const resp = await Promise.race([
-              ai.models.generateContent({
-                model: modelId,
-                contents,
-                ...(Object.keys(config).length > 0 ? { config } : {})
-              }),
-              new Promise<never>((_, reject) => {
-                if (options.signal?.aborted) {
-                  reject(new Error('Gemini script generation was cancelled.'));
-                  return;
-                }
-                const onAbort = () => reject(new Error('Gemini script generation was cancelled.'));
-                options.signal?.addEventListener('abort', onAbort, { once: true });
-                timer = setTimeout(
-                  () => {
-                    options.signal?.removeEventListener('abort', onAbort);
-                    reject(
-                      new Error(
-                        `Gemini request (${modelId}) timed out after ${Math.round(perAttemptTimeoutMs / 1000)}s`
-                      )
-                    );
-                  },
-                  perAttemptTimeoutMs
-                );
-              })
-            ]);
-            rawText = String(resp.text ?? '').trim();
-          }
-
-          if (!rawText) {
-            throw new Error(`Model ${modelId} returned an empty response.`);
-          }
-
-          if (keyCandidate.source === 'pool') {
-            options.keyStore.updateGeminiKeyStatus(options.userId, keyCandidate.id, {
-              status: 'usable',
-              lastCheckedAt: Date.now(),
-              lastError: null,
-              retryAfterAt: null
-            });
-          }
-
-          return {
-            text: rawText,
-            activeModelId: modelId,
-            provider: 'gemini',
-            activeKeyId: keyCandidate.id,
-            activeKeyMasked: keyCandidate.maskedKey,
-            jsonModeUsed: jsonMode
-          };
-        } catch (err) {
-          if (options.signal?.aborted) {
-            throw new Error('Gemini script generation was cancelled.');
-          }
-          const info = classifyGeminiError(err);
-          lastErrorMsg = `[provider=gemini, model=${modelId}] ${info.message}`;
-
-          // Structured JSON rejected -> fall back to JSON MIME, then plain JSON prompt on same model & key
-          if (info.isSchemaRejected && jmIdx + 1 < jsonModes.length) {
-            continue;
-          }
-
-          if (info.isInvalidKey) {
-            if (keyCandidate.source === 'pool') {
-              options.keyStore.updateGeminiKeyStatus(options.userId, keyCandidate.id, {
-                status: 'invalid',
-                lastCheckedAt: Date.now(),
-                lastError: info.message
-              });
-            }
-            break; // try next key
-          }
-
-          if (info.isQuota) {
-            if (keyCandidate.source === 'pool') {
-              const now = Date.now();
-              options.keyStore.updateGeminiKeyStatus(options.userId, keyCandidate.id, {
-                status: info.isDailyQuota ? 'quota_exhausted' : 'cooldown',
-                retryAfterAt: now + info.retryAfterMs,
-                dailyResetAt: info.isDailyQuota ? now + 24 * 60 * 60 * 1000 : null,
-                lastCheckedAt: now,
-                lastError: info.message
-              });
-            }
-            break; // rotate to next key
-          }
-
-          if (info.isModelNotFound) {
-            recentModelFailureUntil.set(modelId, Date.now() + 5 * 60 * 1000);
-            modelNotFound = true;
-            break;
-          }
-
-          if (info.isTimeout || info.isRetryable) {
-            recentModelFailureUntil.set(modelId, Date.now() + 60_000);
-            if (info.isTimeout) modelTimedOut = true;
-            break;
-          }
-
-          // Non-retryable error in Manual mode -> surface immediately with model & provider info
-          if (options.aiModelMode === 'manual') {
-            throw new Error(lastErrorMsg);
-          }
-          break;
-        } finally {
-          if (timer) clearTimeout(timer);
+    for (let manualPass = 0; manualPass < manualMaxPasses; manualPass++) {
+      if (manualPass > 0) {
+        if (options.signal?.aborted) {
+          throw new Error('Gemini script generation was cancelled.');
         }
+        await new Promise((r) => setTimeout(r, 1400 * manualPass));
+      }
+      let sawServerOverloadOnPass = false;
+
+      for (const keyCandidate of keys) {
+        if (options.signal?.aborted) {
+          throw new Error('Gemini script generation was cancelled.');
+        }
+
+        for (let jmIdx = 0; jmIdx < jsonModes.length; jmIdx++) {
+          const jsonMode = jsonModes[jmIdx];
+          attemptCount += 1;
+          try {
+            options.onAttempt?.({
+              modelId,
+              modelIndex: mIdx,
+              totalModels: models.length,
+              keyMasked: keyCandidate.maskedKey,
+              jsonMode,
+              attemptCount
+            });
+          } catch {}
+
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            let rawText: string;
+            if (options.invokeModelFn) {
+              rawText = await options.invokeModelFn({
+                apiKey: keyCandidate.apiKey,
+                modelId,
+                prompt: options.prompt,
+                jsonMode,
+                directVideoFile: options.directVideoFile
+              });
+            } else {
+              const ai = createGeminiClient(keyCandidate.apiKey);
+              const contents = options.directVideoFile?.fileUri
+                ? {
+                    parts: [
+                      {
+                        fileData: {
+                          fileUri: options.directVideoFile.fileUri,
+                          mimeType: options.directVideoFile.mimeType || 'video/mp4'
+                        }
+                      },
+                      { text: options.prompt }
+                    ]
+                  }
+                : options.prompt;
+
+              const supportsThinkingLow =
+                modelId === 'gemini-4-hydrogen' ||
+                modelId === 'gemini-4-argon' ||
+                modelId === 'gemini-3.1-flash-lite' ||
+                modelId === 'gemini-3.8-flash';
+
+              const config: Record<string, unknown> = {
+                ...(supportsThinkingLow ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {})
+              };
+              if (jsonMode === 'schema') {
+                config.responseMimeType = 'application/json';
+                config.responseSchema = TRANSLATIONS_RESPONSE_SCHEMA;
+              } else if (jsonMode === 'mime') {
+                config.responseMimeType = 'application/json';
+              }
+
+              const resp = await Promise.race([
+                ai.models.generateContent({
+                  model: modelId,
+                  contents,
+                  ...(Object.keys(config).length > 0 ? { config } : {})
+                }),
+                new Promise<never>((_, reject) => {
+                  if (options.signal?.aborted) {
+                    reject(new Error('Gemini script generation was cancelled.'));
+                    return;
+                  }
+                  const onAbort = () => reject(new Error('Gemini script generation was cancelled.'));
+                  options.signal?.addEventListener('abort', onAbort, { once: true });
+                  timer = setTimeout(
+                    () => {
+                      options.signal?.removeEventListener('abort', onAbort);
+                      reject(
+                        new Error(
+                          `Gemini request (${modelId}) timed out after ${Math.round(perAttemptTimeoutMs / 1000)}s`
+                        )
+                      );
+                    },
+                    perAttemptTimeoutMs
+                  );
+                })
+              ]);
+              rawText = String(resp.text ?? '').trim();
+            }
+
+            if (!rawText) {
+              throw new Error(`Model ${modelId} returned an empty response.`);
+            }
+
+            if (keyCandidate.source === 'pool') {
+              options.keyStore.updateGeminiKeyStatus(options.userId, keyCandidate.id, {
+                status: 'usable',
+                lastCheckedAt: Date.now(),
+                lastError: null,
+                retryAfterAt: null
+              });
+            }
+
+            return {
+              text: rawText,
+              activeModelId: modelId,
+              provider: 'gemini',
+              activeKeyId: keyCandidate.id,
+              activeKeyMasked: keyCandidate.maskedKey,
+              jsonModeUsed: jsonMode
+            };
+          } catch (err) {
+            if (options.signal?.aborted) {
+              throw new Error('Gemini script generation was cancelled.');
+            }
+            const info = classifyGeminiError(err);
+            lastErrorMsg = `[provider=gemini, model=${modelId}] ${info.message}`;
+
+            // Structured JSON rejected -> fall back to JSON MIME, then plain JSON prompt on same model & key
+            if (info.isSchemaRejected && jmIdx + 1 < jsonModes.length) {
+              continue;
+            }
+
+            if (info.isInvalidKey) {
+              if (keyCandidate.source === 'pool') {
+                options.keyStore.updateGeminiKeyStatus(options.userId, keyCandidate.id, {
+                  status: 'invalid',
+                  lastCheckedAt: Date.now(),
+                  lastError: info.message
+                });
+              }
+              break; // try next key
+            }
+
+            if (info.isQuota) {
+              if (keyCandidate.source === 'pool') {
+                const now = Date.now();
+                options.keyStore.updateGeminiKeyStatus(options.userId, keyCandidate.id, {
+                  status: info.isDailyQuota ? 'quota_exhausted' : 'cooldown',
+                  retryAfterAt: now + info.retryAfterMs,
+                  dailyResetAt: info.isDailyQuota ? now + 24 * 60 * 60 * 1000 : null,
+                  lastCheckedAt: now,
+                  lastError: info.message
+                });
+              }
+              break; // rotate to next key
+            }
+
+            if (info.isModelNotFound) {
+              recentModelFailureUntil.set(modelId, Date.now() + 5 * 60 * 1000);
+              modelNotFound = true;
+              break;
+            }
+
+            if (info.isServerOverload) {
+              sawServerOverloadOnPass = true;
+              recentModelFailureUntil.set(modelId, Date.now() + 2 * 60 * 1000);
+              // In Auto mode, 503/overloaded is model-wide: switch immediately to next fallback model
+              if (options.aiModelMode !== 'manual') {
+                modelServerOverloaded = true;
+              }
+              break;
+            }
+
+            if (info.isTimeout || info.isRetryable) {
+              recentModelFailureUntil.set(modelId, Date.now() + 60_000);
+              if (info.isTimeout) modelTimedOut = true;
+              break;
+            }
+
+            // Non-retryable error in Manual mode -> surface immediately with model & provider info
+            if (options.aiModelMode === 'manual') {
+              throw new Error(lastErrorMsg);
+            }
+            break;
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        }
+
+        if (modelNotFound || modelTimedOut || modelServerOverloaded) break;
       }
 
-      if (modelNotFound || modelTimedOut) break;
+      if (!sawServerOverloadOnPass) break;
     }
 
     // In Manual mode, NEVER switch to another model
     if (options.aiModelMode === 'manual') {
       throw new Error(
-        `Manual model "${lastModelId}" failed (provider: gemini). Manual mode will not switch models automatically. ${lastErrorMsg}`
+        `Manual model "${lastModelId}" failed (provider: gemini). Manual mode will not switch models automatically. Auto Model သို့ပြန်ပြောင်းသုံးပါ။ ${lastErrorMsg}`
       );
     }
   }

@@ -38,7 +38,6 @@ import {
 } from './prompts';
 import {
   buildTranscriptBatches,
-  fillRetellVisualGapSegments,
   generateSrtFromScript,
   generateVttFromScript,
   mergeScriptPreservingLocked,
@@ -46,6 +45,7 @@ import {
   salvageUnrepairedScriptLines,
   validateDubScriptJsonResponse
 } from './validation';
+import { parseSrtToDubScriptSegments } from './srtPromptStudio';
 import {
   defaultDubKeyStore,
   DubSecureKeyStore,
@@ -107,6 +107,16 @@ export interface DubVideoRecapRouterDeps {
     allowAdminPool?: boolean;
   }) => Promise<Buffer | null>;
   downloadR2VideoToLocal: (r2ObjectKey: string, destPath: string) => Promise<boolean>;
+  uploadLocalVideoToR2?: (
+    localPath: string,
+    filenameHint: string,
+    downloadFilename?: string
+  ) => Promise<{ objectKey: string; publicUrl?: string; signedGetUrl: string } | null>;
+  signR2VideoDownloadUrl?: (
+    objectKey: string,
+    downloadFilename?: string
+  ) => Promise<string | null>;
+  getR2Status?: () => { configured: boolean; mode: 'r2_direct' | 'local_stream' };
   jobsTempDir: string;
   keyStore?: DubSecureKeyStore;
   jobStore?: DubVideoRecapJobStore;
@@ -218,9 +228,16 @@ function verifyDubMediaToken(token: string, jobId: string, userId: string): bool
  * Strips raw filesystem paths from public job payloads while preserving safe API stream URLs
  * with HMAC-scoped media tokens so HTML5 <video>/<audio> elements play cleanly in iframes.
  */
-function toPublicJobSnapshot(job: DubVideoRecapJobRecord) {
+export function resolveDubJobStorageMode(
+  job: Pick<DubVideoRecapJobRecord, 'r2ObjectKey' | 'r2OutputKey' | 'r2OutputUrl'>
+): 'r2_direct' | 'local_stream' {
+  return job.r2OutputUrl || job.r2OutputKey || job.r2ObjectKey ? 'r2_direct' : 'local_stream';
+}
+
+export function toPublicJobSnapshot(job: DubVideoRecapJobRecord) {
   const base = `/api/dub-video-recap/jobs/${encodeURIComponent(job.jobId)}`;
   const mt = encodeURIComponent(signDubMediaToken(job.jobId, job.userId));
+  const hasRenderedOutput = Boolean(job.outputMp4Path || job.r2OutputKey || job.r2OutputUrl);
   return {
     ...job,
     sourceVideoPath: job.sourceVideoPath ? 'stored' : '',
@@ -229,9 +246,12 @@ function toPublicJobSnapshot(job: DubVideoRecapJobRecord) {
     outputMp4Path: job.outputMp4Path ? 'stored' : undefined,
     outputSrtPath: job.outputSrtPath ? 'stored' : undefined,
     outputVttPath: job.outputVttPath ? 'stored' : undefined,
+    r2OutputKey: job.r2OutputKey,
+    r2OutputUrl: job.r2OutputUrl,
+    storageMode: resolveDubJobStorageMode(job),
     sourceVideoStreamUrl: job.sourceVideoPath ? `${base}/export/source?mt=${mt}` : undefined,
     masterNarrationUrl: job.masterNarrationPath ? `${base}/export/narration?mt=${mt}` : undefined,
-    outputMp4Url: job.outputMp4Path ? `${base}/export/mp4?mt=${mt}` : undefined,
+    outputMp4Url: hasRenderedOutput ? `${base}/export/mp4?mt=${mt}` : undefined,
     outputSrtUrl: `${base}/export/srt?mt=${mt}`,
     outputVttUrl: `${base}/export/vtt?mt=${mt}`,
     voiceClips: (job.voiceClips || []).map((c) => ({
@@ -378,9 +398,46 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
     }
   }
 
+  async function mirrorRenderedOutputToR2(
+    job: DubVideoRecapJobRecord,
+    outputMp4Path: string
+  ): Promise<void> {
+    if (!deps.uploadLocalVideoToR2 || !outputMp4Path || !fs.existsSync(outputMp4Path)) {
+      return;
+    }
+    const r2Status = deps.getR2Status?.();
+    if (r2Status && !r2Status.configured) {
+      return;
+    }
+    try {
+      const downloadName = sanitizeFilename(job.sourceVideoName, '_dub_recap.mp4');
+      const uploaded = await deps.uploadLocalVideoToR2(
+        outputMp4Path,
+        `${job.jobId}_dub_recap.mp4`,
+        downloadName
+      );
+      if (uploaded) {
+        job.r2OutputKey = uploaded.objectKey;
+        job.r2OutputUrl = uploaded.publicUrl || uploaded.signedGetUrl;
+        jobStore.appendLog(
+          job.jobId,
+          `Uploaded rendered MP4 to Cloudflare R2 (${uploaded.objectKey}).`
+        );
+      }
+    } catch (r2Err) {
+      const msg = r2Err instanceof Error ? r2Err.message : String(r2Err);
+      console.warn('[DubVideoRecap][R2] Output mirror upload skipped:', msg);
+      jobStore.appendLog(
+        job.jobId,
+        `Cloudflare R2 output upload skipped (using local stream fallback): ${msg}`
+      );
+    }
+  }
+
   // ---- 1. Feature Configuration & Model Catalog ----
   router.get('/config', (req, res) => {
     const access = resolveAccess(req);
+    const r2Status = deps.getR2Status?.() || { configured: false, mode: 'local_stream' as const };
     res.json({
       ok: true,
       featureId: DUB_VIDEO_RECAP_FEATURE_ID,
@@ -392,6 +449,8 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
       maxGeminiPoolKeys: Math.min(MAX_GEMINI_POOL_KEYS, access.maxGeminiKeys),
       maxDurationMinutes: !access.isAdmin && access.tier === 'pro' ? PRO_DUB_VIDEO_MAX_MINUTES : null,
       userTier: access.tier,
+      r2Configured: r2Status.configured,
+      storageMode: r2Status.mode,
       defaultVoiceConfig: DEFAULT_DUB_VOICE_CONFIG,
       defaultEditSettings: DEFAULT_DUB_EDIT_SETTINGS,
       voices: VOICE_OPTIONS.map((v) => ({
@@ -569,6 +628,7 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
         fileName,
         projectName,
         betterAutoMode = false,
+        autoCutRecap = false,
         scriptStyle = 'retell',
         executionMode = 'auto',
         aiModelMode = 'auto',
@@ -580,6 +640,7 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
         fileName?: string;
         projectName?: string;
         betterAutoMode?: boolean;
+        autoCutRecap?: boolean;
         scriptStyle?: DubScriptStyle;
         executionMode?: DubExecutionMode;
         aiModelMode?: DubAiModelMode;
@@ -678,11 +739,14 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
         },
         voiceStatus: 'IDLE',
         voiceClips: [],
-        editSettings: { ...DEFAULT_DUB_EDIT_SETTINGS },
+        editSettings: {
+          ...DEFAULT_DUB_EDIT_SETTINGS,
+          autoCutRecap: Boolean(autoCutRecap)
+        },
         renderStatus: 'IDLE',
         partPlan,
         logs: [
-          `[${new Date(now).toISOString()}] Imported "${cleanProjectName || inspection.fileName}" (${inspection.width}x${inspection.height}, ${inspection.fps}fps, ${(inspection.durationMs / 1000).toFixed(1)}s, rotation=${inspection.rotation}°, audio=${inspection.hasAudio ? inspection.audioCodec : 'none'}, parts=${partPlan.length}, betterAuto=${Boolean(betterAutoMode)}, voice=${resolvedVoice.id}).`
+          `[${new Date(now).toISOString()}] Imported "${cleanProjectName || inspection.fileName}" (${inspection.width}x${inspection.height}, ${inspection.fps}fps, ${(inspection.durationMs / 1000).toFixed(1)}s, rotation=${inspection.rotation}°, audio=${inspection.hasAudio ? inspection.audioCodec : 'none'}, parts=${partPlan.length}, storage=${r2ObjectKey ? 'cloudflare_r2' : 'local_stream'}, betterAuto=${Boolean(betterAutoMode)}, voice=${resolvedVoice.id}).`
         ],
         createdAt: now,
         updatedAt: now
@@ -822,6 +886,12 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
               ...incoming.brandLogo
             }
           : job.editSettings.brandLogo,
+        introThumbnail: incoming.introThumbnail
+          ? {
+              ...(job.editSettings.introThumbnail || DEFAULT_DUB_EDIT_SETTINGS.introThumbnail!),
+              ...incoming.introThumbnail
+            }
+          : job.editSettings.introThumbnail,
         // Keep legacy watermark fields synced with watermarkConfig
         watermarkEnabled:
           typeof incoming.watermarkConfig?.enabled === 'boolean'
@@ -1094,17 +1164,28 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
     job: DubVideoRecapJobRecord
   ): DubTranscriptSegment[] {
     if (job.transcript?.segments?.length) {
-      if (job.scriptStyle === 'retell') {
-        return fillRetellVisualGapSegments(
-          job.transcript.segments,
-          job.inspection?.durationMs || job.transcript.durationMs || 6000
-        );
-      }
       return job.transcript.segments;
     }
-    // Create clean 6.5-second observable intervals across the video when Direct Video runs without speech transcript
+    // Create clean 6-second observable intervals across the video when Direct Video mode is explicitly run without AssemblyAI
     const totalMs = Math.max(6000, job.inspection?.durationMs || 6000);
-    return fillRetellVisualGapSegments([], totalMs, { minGapMs: 2500, chunkMs: 6500 });
+    const stepMs = 6000;
+    const slots: DubTranscriptSegment[] = [];
+    let id = 0;
+    for (let startMs = 0; startMs < totalMs; startMs += stepMs) {
+      const endMs = Math.min(totalMs, startMs + stepMs);
+      if (endMs - startMs < 500) break;
+      slots.push({
+        id: id++,
+        startMs,
+        endMs,
+        durationMs: endMs - startMs,
+        speaker: 'NARRATOR',
+        text: '[Observe video interval — narrate only visible facts and audible dialogue]',
+        confidence: 1.0,
+        words: []
+      });
+    }
+    return slots;
   }
 
   router.post('/jobs/:jobId/prompt-preview', (req, res) => {
@@ -1463,6 +1544,70 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
     return res.json({ ok: true, job: toPublicJobSnapshot(job) });
   });
 
+  // ---- 9B. SRT Prompt Dub Studio: Direct `.srt` Import (bypasses AssemblyAI & Gemini auto-script) ----
+  router.post('/jobs/:jobId/srt/import', (req, res) => {
+    const userId = requireUser(req, res);
+    if (!userId) return;
+    const job = requireJob(req, res, userId);
+    if (!job) return;
+    if (!enforceDubPlanAccess(req, res, job.inspection?.durationMs)) return;
+
+    const { srtText, sanitizeForTts = true } = (req.body || {}) as {
+      srtText?: string;
+      sanitizeForTts?: boolean;
+    };
+
+    if (typeof srtText !== 'string' || !srtText.trim()) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Please paste or upload a valid .srt subtitle script first.'
+      });
+    }
+
+    const parsed = parseSrtToDubScriptSegments(srtText, { sanitizeForTts: Boolean(sanitizeForTts) });
+    if (parsed.segments.length === 0) {
+      return res.status(400).json({
+        ok: false,
+        error:
+          'No valid SRT subtitle cues found. Make sure each block includes timestamps like 00:00:00,500 --> 00:00:05,200.'
+      });
+    }
+
+    job.script = parsed.segments;
+    job.scriptVersion = (job.scriptVersion || 0) + 1;
+    job.scriptStatus = 'COMPLETED';
+    job.transcriptStatus = 'COMPLETED';
+    job.executionMode = 'manual';
+    job.voiceClips = [];
+    job.voiceStatus = 'IDLE';
+    job.masterNarrationPath = undefined;
+    job.masterNarrationDurationMs = undefined;
+    job.renderStatus = 'IDLE';
+    job.outputMp4Path = undefined;
+    job.outputSrtPath = undefined;
+    job.outputVttPath = undefined;
+    job.r2OutputKey = undefined;
+    job.r2OutputUrl = undefined;
+    job.status = 'IDLE';
+    job.currentStage = 'voice';
+    job.progress = 55;
+    job.errorMessage = undefined;
+    job.keyStatusSummary = `Imported ${parsed.segments.length} SRT cue(s) — ready for voice synthesis.`;
+    jobStore.appendLog(
+      job.jobId,
+      `[SRT Prompt Studio] Imported ${parsed.segments.length} timed SRT cues (${(parsed.totalDurationMs / 1000).toFixed(1)}s, sanitizeForTts=${Boolean(sanitizeForTts)}).`
+    );
+
+    return res.json({
+      ok: true,
+      job: toPublicJobSnapshot(job),
+      parsedCount: parsed.segments.length,
+      warnings: parsed.warnings,
+      foreignCharLineIds: parsed.foreignCharLineIds,
+      totalDurationMs: parsed.totalDurationMs
+    });
+  });
+
   // Explicit Repair / Shorten / Review actions
   router.post('/jobs/:jobId/script/shorten/:segmentId', async (req, res) => {
     const userId = requireUser(req, res);
@@ -1624,9 +1769,10 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
           geminiApiKey: primaryOrFirstKey,
           geminiApiKeys: combinedUserKeys,
           allowAdminPool: access.isAdmin,
+          preserveNaturalPace: Boolean(job.editSettings?.autoCutRecap),
           signal: ctrl.signal,
           shortenLineFn:
-            enableAutoShorten && job.executionMode === 'auto'
+            enableAutoShorten && job.executionMode === 'auto' && !job.editSettings?.autoCutRecap
               ? async (seg, targetSec) => {
                   const p = buildShortenLinePrompt(
                     seg.text,
@@ -1673,9 +1819,23 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
         job.currentStage = 'preview';
         job.progress = 82;
         const reviewCount = aligned.clips.filter((c) => c.needsReview).length;
+        const requestedVoiceMeta = resolveDubVoiceOption(job.voiceConfig.voiceId);
+        const proSuccessCount = aligned.clips.filter((c) => c.engine === 'gemini_pro').length;
+        const proFallbackClip = aligned.clips.find((c) => Boolean(c.fallbackReason));
+        const engineSummary =
+          requestedVoiceMeta.tier === 'pro'
+            ? proSuccessCount === aligned.clips.length
+              ? ` · PRO AI (${requestedVoiceMeta.geminiVoice})`
+              : ` · PRO AI ${proSuccessCount}/${aligned.clips.length} (fallback: ${proFallbackClip?.fallbackReason || 'Edge Neural'})`
+            : '';
+        if (requestedVoiceMeta.tier === 'pro' && proSuccessCount < aligned.clips.length) {
+          job.keyStatusSummary = `Pro AI voice (${requestedVoiceMeta.geminiVoice}) fell back to Edge Neural on ${aligned.clips.length - proSuccessCount}/${aligned.clips.length} clip(s): ${proFallbackClip?.fallbackReason || 'Check Gemini API key or quota.'}`;
+        } else if (requestedVoiceMeta.tier === 'pro' && proSuccessCount > 0) {
+          job.keyStatusSummary = `Pro AI voice (${requestedVoiceMeta.geminiVoice}) generated ${proSuccessCount}/${aligned.clips.length} clips.`;
+        }
         jobStore.appendLog(
           job.jobId,
-          `Aligned ${aligned.clips.length} TTS clips into master narration (${(aligned.masterNarrationDurationMs / 1000).toFixed(1)}s${reviewCount > 0 ? `, ${reviewCount} flagged for review` : ''}).`
+          `Aligned ${aligned.clips.length} TTS clips into master narration (${(aligned.masterNarrationDurationMs / 1000).toFixed(1)}s${reviewCount > 0 ? `, ${reviewCount} flagged for review` : ''}${engineSummary}).`
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Voice generation failed.';
@@ -1719,8 +1879,8 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
     job.currentStage = 'render';
     job.renderStatus = 'RUNNING';
     job.errorMessage = undefined;
-    if (!retryFailedPartsOnly && job.partPlan.every((p) => p.status === 'COMPLETED' && p.verified)) {
-      // Fresh render requested after user changed edit settings
+    if (!retryFailedPartsOnly) {
+      // Fresh render requested (e.g. post-render Ratio or Cover Thumbnail change) — never reuse stale parts
       job.partPlan = planLongVideoParts(job.inspection.durationMs);
     }
     jobStore.saveJob(job);
@@ -1734,6 +1894,7 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
           masterNarrationPath: job.masterNarrationPath!,
           inspection: job.inspection!,
           script: job.script,
+          voiceClips: job.voiceClips,
           editSettings: job.editSettings,
           existingPartPlan: job.partPlan,
           signal: ctrl.signal,
@@ -1749,10 +1910,23 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
         job.outputSrtPath = result.outputSrtPath;
         job.outputVttPath = result.outputVttPath;
         job.outputVerified = result.verified;
+        job.outputDurationMs = result.outputDurationMs;
+        if (deps.getR2Status?.().configured && deps.uploadLocalVideoToR2) {
+          job.progress = 98;
+          job.keyStatusSummary = 'Uploading rendered MP4 to Cloudflare R2...';
+          jobStore.saveJob(job);
+          await mirrorRenderedOutputToR2(job, result.outputMp4Path);
+        }
         job.renderStatus = 'COMPLETED';
         job.status = 'COMPLETED';
         job.currentStage = 'export';
         job.progress = 100;
+        const cutTag = result.autoCutSummary
+          ? ` (Auto-Cut ${(result.autoCutSummary.sourceDurationMs / 1000).toFixed(1)}s → ${(result.outputDurationMs / 1000).toFixed(1)}s)`
+          : '';
+        job.keyStatusSummary = job.r2OutputKey
+          ? `Render Completed${cutTag} — Cloudflare R2 MP4, SRT & VTT ready!`
+          : `Render Completed${cutTag} — MP4, SRT & VTT ready!`;
         jobStore.saveJob(job);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Background render failed.';
@@ -1848,12 +2022,22 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
               ...(job.editSettings.brandLogo || DEFAULT_DUB_EDIT_SETTINGS.brandLogo!),
               ...incoming.brandLogo
             }
-          : job.editSettings.brandLogo
+          : job.editSettings.brandLogo,
+        introThumbnail: incoming.introThumbnail
+          ? {
+              ...(job.editSettings.introThumbnail || DEFAULT_DUB_EDIT_SETTINGS.introThumbnail!),
+              ...incoming.introThumbnail
+            }
+          : job.editSettings.introThumbnail
       };
     }
 
     job.betterAutoMode = true;
     job.executionMode = 'auto';
+    job.aiModelMode = 'auto';
+    if (!job.selectedModelId || job.selectedModelId === 'gemini-4-hydrogen') {
+      job.selectedModelId = getDefaultDubGeminiModelId();
+    }
     job.errorMessage = undefined;
     job.status = 'RUNNING';
     job.keyStatusSummary = 'Auto Mode: Starting full pipeline...';
@@ -1916,14 +2100,9 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
         if (ctrl.signal.aborted) throw new Error('Auto Mode cancelled.');
 
         // STAGE 2: Auto Burmese Translation / Retell Recap Script
-        // For RETELL mode in AUTO MOD, upload video to Gemini Files API & fill silent gaps so
-        // Gemini watches every scene and narrates from 0:00 to the end (not just speaking segments).
+        // Strictly use AssemblyAI speech-timed transcript (unless user explicitly enabled Developer Direct Video)
         let directVideoFileRef: { fileUri: string; mimeType: string } | undefined;
         let preferredKeyId: string | undefined;
-        const canUseDirectVideo =
-          (job.scriptStyle === 'retell' || job.directVideo.enabled) &&
-          fs.existsSync(job.sourceVideoPath) &&
-          (job.inspection?.fileSizeBytes || 0) <= 350 * 1024 * 1024;
 
         const needsScript =
           forceRegenerateScript ||
@@ -1931,86 +2110,63 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
           !job.script.some((s) => s.text && s.text.trim().length > 0) ||
           job.scriptStatus !== 'COMPLETED';
 
-        if (needsScript && canUseDirectVideo) {
-          try {
-            job.currentStage = 'script';
-            job.scriptStatus = 'RUNNING';
-            job.progress = 48;
-            job.keyStatusSummary = 'Auto Mode (2/4): Uploading video so AI can watch all scenes...';
-            jobStore.saveJob(job);
-
-            const uploaded = await ensureGeminiUploadedVideoFile({
-              keyStore,
-              userId,
-              videoFilePath: job.sourceVideoPath,
-              existingDirectVideo: job.directVideo,
-              settingsGeminiKey,
-              settingsGeminiKeys,
-              maxUserKeys: access.maxGeminiKeys,
-              allowServerEnvKey: access.isAdmin,
-              signal: ctrl.signal,
-              onStatus: (uploadStatus, detail) => {
-                job.directVideo = { ...job.directVideo, uploadStatus };
-                jobStore.appendLog(job.jobId, `[Auto Mode] ${detail}`);
-              }
-            });
-            preferredKeyId = uploaded.activeKeyId;
-            job.directVideo = {
-              ...uploaded,
-              enabled: true,
-              activeModelId: job.selectedModelId,
-              activeKeyId: uploaded.activeKeyId,
-              promptVersion: DUB_PROMPT_VERSIONS.directVideo
-            };
-            directVideoFileRef = {
-              fileUri: uploaded.fileUri!,
-              mimeType: uploaded.mimeType || 'video/mp4'
-            };
-            job.promptVersion = DUB_PROMPT_VERSIONS.directVideo;
-            jobStore.saveJob(job);
-          } catch (directErr) {
-            if (ctrl.signal.aborted) throw directErr;
-            // Seamlessly fall back to AssemblyAI transcript-based Retell if Files API is unavailable
-            directVideoFileRef = undefined;
-            preferredKeyId = undefined;
-            job.directVideo = {
-              ...job.directVideo,
-              enabled: false,
-              uploadStatus: 'failed',
-              errorMessage: directErr instanceof Error ? directErr.message : String(directErr)
-            };
-            jobStore.appendLog(
-              job.jobId,
-              `[Auto Mode] Direct Video skipped (${job.directVideo.errorMessage}); falling back to transcript script.`
-            );
-          }
+        if (needsScript && job.directVideo.enabled && fs.existsSync(job.sourceVideoPath)) {
+          const uploaded = await ensureGeminiUploadedVideoFile({
+            keyStore,
+            userId,
+            videoFilePath: job.sourceVideoPath,
+            existingDirectVideo: job.directVideo,
+            settingsGeminiKey,
+            settingsGeminiKeys,
+            maxUserKeys: access.maxGeminiKeys,
+            allowServerEnvKey: access.isAdmin,
+            signal: ctrl.signal,
+            onStatus: (uploadStatus, detail) => {
+              job.directVideo = { ...job.directVideo, uploadStatus };
+              jobStore.appendLog(job.jobId, `[Auto Mode] ${detail}`);
+            }
+          });
+          preferredKeyId = uploaded.activeKeyId;
+          job.directVideo = {
+            ...uploaded,
+            enabled: true,
+            activeModelId: job.selectedModelId,
+            activeKeyId: uploaded.activeKeyId,
+            promptVersion: DUB_PROMPT_VERSIONS.directVideo
+          };
+          directVideoFileRef = {
+            fileUri: uploaded.fileUri!,
+            mimeType: uploaded.mimeType || 'video/mp4'
+          };
+          job.promptVersion = DUB_PROMPT_VERSIONS.directVideo;
+          jobStore.saveJob(job);
         }
 
-        let timeline = directVideoFileRef
+        const timeline = job.directVideo.enabled
           ? resolveTimelineForDirectVideoWithoutTranscript(job)
           : job.transcript?.segments || [];
 
         if (timeline.length === 0) {
-          throw new Error('No transcript segments or video scenes found for Auto Translation / Recap.');
+          throw new Error('No transcript segments found for Auto Translation / Recap.');
         }
 
         if (needsScript) {
           job.currentStage = 'script';
           job.scriptStatus = 'RUNNING';
           job.progress = 51;
-          job.keyStatusSummary = `Auto Mode (2/4): Generating Burmese ${job.scriptStyle === 'retell' ? 'Recap (Full Video)' : 'Translation'}...`;
+          job.keyStatusSummary = `Auto Mode (2/4): Generating Burmese ${job.scriptStyle === 'retell' ? 'Recap (Retell)' : 'Translation'}...`;
           jobStore.saveJob(job);
 
-          const batchLimit = job.scriptStyle === 'retell' ? 60 : 75;
-          let batches = buildTranscriptBatches(timeline, batchLimit);
+          const batchLimit = 75;
+          const batches = buildTranscriptBatches(timeline, batchLimit);
           let workingScript: DubScriptSegment[] = forceRegenerateScript ? [] : [...(job.script || [])];
           let prevNarrationLines: string[] = [];
           let rollingStoryNotes = job.storyNotes || '';
 
           for (let bIdx = 0; bIdx < batches.length; bIdx++) {
             if (ctrl.signal.aborted) throw new Error('Auto Mode cancelled.');
-            let batch = batches[bIdx];
-            let { prompt, promptVersion } = buildJobPromptForSegments(
+            const batch = batches[bIdx];
+            const { prompt, promptVersion } = buildJobPromptForSegments(
               { ...job, storyNotes: rollingStoryNotes },
               batch,
               prevNarrationLines
@@ -2019,49 +2175,27 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
             job.promptVersion = promptVersion;
 
             const batchBasePct = 51 + Math.round((bIdx / batches.length) * 14);
-            let execRes;
-            try {
-              execRes = await executeDubGeminiCall({
-                keyStore,
-                userId,
-                prompt,
-                aiModelMode: job.aiModelMode,
-                selectedModelId: job.selectedModelId,
-                expectJson: true,
-                directVideoFile: directVideoFileRef,
-                preferredKeyId,
-                settingsGeminiKey,
-                settingsGeminiKeys,
-                maxUserKeys: access.maxGeminiKeys,
-                allowServerEnvKey: access.isAdmin,
-                signal: ctrl.signal,
-                onAttempt: (info) => {
-                  job.activeModelId = info.modelId;
-                  job.progress = Math.min(62, batchBasePct + Math.min(8, info.attemptCount));
-                  job.keyStatusSummary = `Auto Mode (2/4): ${info.modelId} (${info.keyMasked})...`;
-                  jobStore.saveJob(job);
-                }
-              });
-            } catch (batchErr) {
-              if (ctrl.signal.aborted) throw batchErr;
-              // If Direct Video file failed (e.g. uploader key exhausted mid-run), cleanly fall back to transcript
-              if (directVideoFileRef && job.transcript?.segments?.length) {
-                jobStore.appendLog(
-                  job.jobId,
-                  `[Auto Mode] Direct Video batch failed (${batchErr instanceof Error ? batchErr.message : String(batchErr)}); falling back to transcript mode.`
-                );
-                directVideoFileRef = undefined;
-                preferredKeyId = undefined;
-                job.directVideo = { ...job.directVideo, enabled: false };
-                timeline = job.transcript.segments;
-                batches = buildTranscriptBatches(timeline, batchLimit);
-                bIdx = -1;
-                workingScript = forceRegenerateScript ? [] : [...(job.script || [])];
-                prevNarrationLines = [];
-                continue;
+            const execRes = await executeDubGeminiCall({
+              keyStore,
+              userId,
+              prompt,
+              aiModelMode: job.aiModelMode,
+              selectedModelId: job.selectedModelId,
+              expectJson: true,
+              directVideoFile: directVideoFileRef,
+              preferredKeyId,
+              settingsGeminiKey,
+              settingsGeminiKeys,
+              maxUserKeys: access.maxGeminiKeys,
+              allowServerEnvKey: access.isAdmin,
+              signal: ctrl.signal,
+              onAttempt: (info) => {
+                job.activeModelId = info.modelId;
+                job.progress = Math.min(62, batchBasePct + Math.min(8, info.attemptCount));
+                job.keyStatusSummary = `Auto Mode (2/4): ${info.modelId} (${info.keyMasked})...`;
+                jobStore.saveJob(job);
               }
-              throw batchErr;
-            }
+            });
 
             job.activeModelId = execRes.activeModelId;
             job.provider = execRes.provider;
@@ -2125,7 +2259,7 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
               }
             }
 
-            // Salvage any remaining blank slots (digit/markdown/overflow formatting) so no scene drops voice
+            // Salvage any remaining blank slots (digit/markdown/overflow formatting) so no spoken line is dropped
             workingScript = salvageUnrepairedScriptLines(rawCandidates, batch, workingScript);
 
             const batchDoneTexts = batch
@@ -2150,7 +2284,7 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
           job.progress = 68;
           jobStore.appendLog(
             job.jobId,
-            `[Auto Mode] Burmese ${job.scriptStyle.toUpperCase()} script ready (${workingScript.length} lines${directVideoFileRef ? ', Direct Video full-scene coverage' : ''}).`
+            `[Auto Mode] Burmese ${job.scriptStyle.toUpperCase()} script ready (${workingScript.length} lines).`
           );
         }
 
@@ -2182,8 +2316,11 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
           geminiApiKey: primaryOrFirstKey,
           geminiApiKeys: combinedUserKeys,
           allowAdminPool: access.isAdmin,
+          preserveNaturalPace: Boolean(job.editSettings?.autoCutRecap),
           signal: ctrl.signal,
-          shortenLineFn: async (seg, targetSec) => {
+          shortenLineFn: job.editSettings?.autoCutRecap
+            ? undefined
+            : async (seg, targetSec) => {
             const p = buildShortenLinePrompt(
               seg.text,
               targetSec,
@@ -2225,9 +2362,17 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
         job.masterNarrationDurationMs = aligned.masterNarrationDurationMs;
         job.voiceStatus = 'COMPLETED';
         job.progress = 82;
+        const proSuccessCount = aligned.clips.filter((c) => c.engine === 'gemini_pro').length;
+        const proFallbackClip = aligned.clips.find((c) => Boolean(c.fallbackReason));
+        const proNote =
+          voiceMeta.tier === 'pro'
+            ? proSuccessCount === aligned.clips.length
+              ? `, engine=gemini_pro:${voiceMeta.geminiVoice}`
+              : `, pro_ai=${proSuccessCount}/${aligned.clips.length} (${proFallbackClip?.fallbackReason || 'edge fallback'})`
+            : '';
         jobStore.appendLog(
           job.jobId,
-          `[Auto Mode] Voice aligned (${aligned.clips.length} clips, voice=${voiceMeta.id}).`
+          `[Auto Mode] Voice aligned (${aligned.clips.length} clips, voice=${voiceMeta.id}${proNote}).`
         );
 
         if (ctrl.signal.aborted) throw new Error('Auto Mode cancelled.');
@@ -2245,6 +2390,7 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
           masterNarrationPath: job.masterNarrationPath!,
           inspection: job.inspection!,
           script: job.script,
+          voiceClips: job.voiceClips,
           editSettings: job.editSettings,
           existingPartPlan: job.partPlan,
           signal: ctrl.signal,
@@ -2261,11 +2407,23 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
         job.outputSrtPath = result.outputSrtPath;
         job.outputVttPath = result.outputVttPath;
         job.outputVerified = result.verified;
+        job.outputDurationMs = result.outputDurationMs;
+        if (deps.getR2Status?.().configured && deps.uploadLocalVideoToR2) {
+          job.progress = 98;
+          job.keyStatusSummary = 'Auto Mode (4/4): Uploading final MP4 to Cloudflare R2...';
+          jobStore.saveJob(job);
+          await mirrorRenderedOutputToR2(job, result.outputMp4Path);
+        }
         job.renderStatus = 'COMPLETED';
         job.status = 'COMPLETED';
         job.currentStage = 'export';
         job.progress = 100;
-        job.keyStatusSummary = 'Auto Mode Completed — MP4, SRT & VTT ready!';
+        const cutTag = result.autoCutSummary
+          ? ` (Auto-Cut ${(result.autoCutSummary.sourceDurationMs / 1000).toFixed(1)}s → ${(result.outputDurationMs / 1000).toFixed(1)}s)`
+          : '';
+        job.keyStatusSummary = job.r2OutputKey
+          ? `Auto Mode Completed${cutTag} — Cloudflare R2 MP4, SRT & VTT ready!`
+          : `Auto Mode Completed${cutTag} — MP4, SRT & VTT ready!`;
         jobStore.saveJob(job);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Auto Mode pipeline failed.';
@@ -2351,16 +2509,120 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
     res.send(vtt);
   });
 
-  router.get('/jobs/:jobId/export/mp4', (req, res) => {
+  router.get('/jobs/:jobId/export/mp4/download-url', async (req, res) => {
     const job = requireJobForMedia(req, res);
-    if (!job || !job.outputMp4Path) {
-      return res.status(404).json({ ok: false, error: 'Rendered MP4 not available yet.' });
+    if (!job) return;
+
+    const downloadName = sanitizeFilename(
+      String(req.query.name || job.sourceVideoName),
+      '_dub_recap.mp4'
+    );
+
+    if (job.r2OutputKey && deps.signR2VideoDownloadUrl) {
+      try {
+        const signedUrl = await deps.signR2VideoDownloadUrl(job.r2OutputKey, downloadName);
+        if (signedUrl) {
+          return res.json({
+            ok: true,
+            storage: 'r2',
+            url: signedUrl,
+            objectKey: job.r2OutputKey,
+            filename: downloadName
+          });
+        }
+      } catch (err) {
+        console.warn('[DubVideoRecap][R2] Failed to sign R2 download URL:', err);
+      }
     }
+
+    // Lazily mirror previously rendered local MP4 to Cloudflare R2 when configured
+    if (
+      !job.r2OutputKey &&
+      job.outputMp4Path &&
+      fs.existsSync(job.outputMp4Path) &&
+      deps.getR2Status?.().configured &&
+      deps.uploadLocalVideoToR2
+    ) {
+      try {
+        const uploaded = await deps.uploadLocalVideoToR2(
+          job.outputMp4Path,
+          `${job.jobId}_dub_recap.mp4`,
+          downloadName
+        );
+        if (uploaded) {
+          job.r2OutputKey = uploaded.objectKey;
+          job.r2OutputUrl = uploaded.publicUrl || uploaded.signedGetUrl;
+          jobStore.saveJob(job);
+          return res.json({
+            ok: true,
+            storage: 'r2',
+            url: uploaded.signedGetUrl,
+            objectKey: uploaded.objectKey,
+            filename: downloadName
+          });
+        }
+      } catch (err) {
+        console.warn('[DubVideoRecap][R2] On-demand R2 output upload failed:', err);
+      }
+    }
+
+    if (job.outputMp4Path && fs.existsSync(job.outputMp4Path)) {
+      const mt = encodeURIComponent(signDubMediaToken(job.jobId, job.userId));
+      return res.json({
+        ok: true,
+        storage: 'local',
+        url: `/api/dub-video-recap/jobs/${encodeURIComponent(job.jobId)}/export/mp4?mt=${mt}&dl=1&name=${encodeURIComponent(downloadName)}`,
+        filename: downloadName
+      });
+    }
+
+    if (job.r2OutputUrl) {
+      return res.json({
+        ok: true,
+        storage: 'r2',
+        url: job.r2OutputUrl,
+        objectKey: job.r2OutputKey,
+        filename: downloadName
+      });
+    }
+
+    return res.status(404).json({ ok: false, error: 'Rendered MP4 not available yet.' });
+  });
+
+  router.get('/jobs/:jobId/export/mp4', async (req, res) => {
+    const job = requireJobForMedia(req, res);
+    if (!job) return;
     const downloadName =
       req.query.dl === '1'
         ? sanitizeFilename(String(req.query.name || job.sourceVideoName), '.mp4')
         : undefined;
-    streamFileWithRangeSupport(req, res, job.outputMp4Path, 'video/mp4', downloadName);
+
+    if (job.outputMp4Path && fs.existsSync(job.outputMp4Path)) {
+      streamFileWithRangeSupport(req, res, job.outputMp4Path, 'video/mp4', downloadName);
+      return;
+    }
+
+    if (job.r2OutputKey && deps.signR2VideoDownloadUrl) {
+      try {
+        const signedUrl = await deps.signR2VideoDownloadUrl(
+          job.r2OutputKey,
+          downloadName || sanitizeFilename(job.sourceVideoName, '.mp4')
+        );
+        if (signedUrl) {
+          res.redirect(302, signedUrl);
+          return;
+        }
+      } catch (err) {
+        console.warn('[DubVideoRecap][R2] Fallback redirect signing failed:', err);
+      }
+    }
+
+    if (job.r2OutputUrl) {
+      res.redirect(302, job.r2OutputUrl);
+      return;
+    }
+
+    return res.status(404).json({ ok: false, error: 'Rendered MP4 not available yet.' });
   });
 
   router.get('/jobs/:jobId/export/source', (req, res) => {

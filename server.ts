@@ -119,6 +119,11 @@ import {
   type SiteOnlineNotification
 } from './src/utils/recapEngine.ts';
 import {
+  clampAssSubtitlePosY,
+  countVisualSubtitleChars,
+  wrapSubtitleTextForAss
+} from './src/originalRecapAutoFlow/promptsAndRules.ts';
+import {
   R2_MULTIPART_THRESHOLD_BYTES,
   R2_DEFAULT_PART_SIZE_BYTES,
   R2_MAX_UPLOAD_BYTES,
@@ -252,12 +257,14 @@ async function uploadLocalFileToR2(
   downloadFilename?: string
 ): Promise<{ objectKey: string; publicUrl?: string; signedGetUrl: string }> {
   const client = createR2S3Client(cfg);
+  const fileStat = fs.statSync(localPath);
   const fileStream = fs.createReadStream(localPath);
   await client.send(
     new PutObjectCommand({
       Bucket: cfg.bucketName,
       Key: objectKey,
       Body: fileStream,
+      ContentLength: fileStat.size,
       ContentType: contentType
     })
   );
@@ -727,7 +734,7 @@ async function synthesizeGeminiProVoiceWavBuffer(
   jobId: string,
   maxDurationSec?: number,
   rethrowOnRotate = false
-): Promise<{ wavBuffer: Buffer; durationMs: number } | null> {
+): Promise<{ wavBuffer: Buffer; durationMs: number; modelUsed?: string } | null> {
   if (!rethrowOnRotate && Date.now() < geminiTtsCooldownUntil) {
     return null;
   }
@@ -735,15 +742,23 @@ async function synthesizeGeminiProVoiceWavBuffer(
     const cleanText = text.trim();
     if (!cleanText) return null;
 
-    let ttsResponse: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
-    const ttsCandidates = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'];
+    let inlinePart: { data?: string; mimeType?: string } | undefined;
+    let modelUsed = '';
+    let lastQuotaErr: unknown = null;
+    let lastNonQuotaErr: unknown = null;
+    const ttsCandidates = [
+      'gemini-3.8-flash-lite-tts',
+      'gemini-3.8-flash-tts',
+      'gemini-2.5-flash-preview-tts',
+      'gemini-2.5-pro-preview-tts'
+    ];
     for (const ttsModel of ttsCandidates) {
-      let modelNotFound = false;
+      let advanceToNextModel = false;
       for (let ttsAttempt = 0; ttsAttempt < 2; ttsAttempt++) {
         try {
-          ttsResponse = await ai.models.generateContent({
+          const ttsResponse = await ai.models.generateContent({
             model: ttsModel,
-            contents: [{ parts: [{ text: cleanText }] }],
+            contents: [{ role: 'user', parts: [{ text: cleanText }] }],
             config: {
               responseModalities: [Modality.AUDIO],
               speechConfig: {
@@ -753,31 +768,80 @@ async function synthesizeGeminiProVoiceWavBuffer(
               }
             }
           });
+          const parts = ttsResponse.candidates?.[0]?.content?.parts || [];
+          const foundInline = parts.find((p) => Boolean(p?.inlineData?.data))?.inlineData;
+          if (foundInline?.data) {
+            inlinePart = foundInline;
+            modelUsed = ttsModel;
+            break;
+          }
+          // Model returned empty / non-audio response (e.g. finishReason=OTHER) — try next TTS candidate
+          advanceToNextModel = true;
+          lastNonQuotaErr = new Error(
+            `TTS model ${ttsModel} returned no audio data (finishReason=${ttsResponse.candidates?.[0]?.finishReason || 'empty'}).`
+          );
           break;
         } catch (ttsErr) {
           const msg = ttsErr instanceof Error ? ttsErr.message : String(ttsErr || '');
-          if (msg.includes('404') || msg.toLowerCase().includes('not found')) {
-            modelNotFound = true;
+          const lower = msg.toLowerCase();
+          const errInfo = isApiKeyQuotaOrLimitError(ttsErr);
+
+          // Invalid API key — abort candidate loop immediately so key rotator can move to the next key
+          if (isGeminiApiKeyExplicitlyInvalid(ttsErr)) {
+            throw ttsErr;
+          }
+
+          // Per-model quota / 429 — try remaining TTS model buckets on this key before rotating key
+          if (errInfo.shouldRotate || errInfo.isQuotaLimit) {
+            lastQuotaErr = ttsErr;
+            advanceToNextModel = true;
             break;
           }
+
+          // Model unavailable / unsupported on this key or endpoint — fall through to next TTS candidate
+          if (
+            msg.includes('404') ||
+            lower.includes('not found') ||
+            msg.includes('400') ||
+            lower.includes('invalid_argument') ||
+            lower.includes('not supported') ||
+            msg.includes('403') ||
+            lower.includes('permission') ||
+            lower.includes('not enabled')
+          ) {
+            lastNonQuotaErr = ttsErr;
+            advanceToNextModel = true;
+            break;
+          }
+
           if (ttsAttempt === 0 && isTransientModelOverloadError(ttsErr)) {
             await new Promise((r) => setTimeout(r, 1100));
             continue;
           }
           if (isTransientModelOverloadError(ttsErr)) {
-            modelNotFound = true;
+            lastNonQuotaErr = ttsErr;
+            advanceToNextModel = true;
             break;
           }
-          throw ttsErr;
+          lastNonQuotaErr = ttsErr;
+          advanceToNextModel = true;
+          break;
         }
       }
-      if (ttsResponse) break;
-      if (!modelNotFound) break;
+      if (inlinePart?.data) break;
+      if (!advanceToNextModel) break;
     }
-    if (!ttsResponse) return null;
 
-    const inlinePart = ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-    if (!inlinePart?.data) return null;
+    if (!inlinePart?.data) {
+      if (lastQuotaErr) {
+        throw lastQuotaErr;
+      }
+      if (lastNonQuotaErr) {
+        const msg = lastNonQuotaErr instanceof Error ? lastNonQuotaErr.message : String(lastNonQuotaErr);
+        console.warn(`[Gemini Pro TTS:${geminiVoiceName}] All TTS candidates failed: ${msg.slice(0, 220)}`);
+      }
+      return null;
+    }
 
     const rawBuffer = Buffer.from(inlinePart.data, 'base64');
     const rawWav =
@@ -838,7 +902,7 @@ async function synthesizeGeminiProVoiceWavBuffer(
         }
       }
 
-      return { wavBuffer: finalWav, durationMs };
+      return { wavBuffer: finalWav, durationMs, modelUsed };
     } finally {
       try {
         if (fs.existsSync(inWav)) fs.unlinkSync(inWav);
@@ -847,11 +911,11 @@ async function synthesizeGeminiProVoiceWavBuffer(
     }
   } catch (err: any) {
     const errInfo = isApiKeyQuotaOrLimitError(err);
-    if (rethrowOnRotate && errInfo.shouldRotate) {
+    if (rethrowOnRotate && (errInfo.shouldRotate || isGeminiApiKeyExplicitlyInvalid(err))) {
       throw err;
     }
     const msg = String(err?.message || err || '');
-    if (errInfo.isQuotaLimit) {
+    if (!rethrowOnRotate && errInfo.isQuotaLimit) {
       const retryMatch = msg.match(/"retryDelay"\s*:\s*"(\d+)s"/);
       const retrySec = retryMatch ? Number(retryMatch[1]) : 3600;
       const cooldownMs = Math.min(12 * 3600_000, Math.max(60_000, retrySec * 1000));
@@ -863,7 +927,7 @@ async function synthesizeGeminiProVoiceWavBuffer(
         );
       }
     } else {
-      console.info(`[Gemini TTS:${geminiVoiceName}] Falling back to Neural Character TTS:`, msg.slice(0, 180));
+      console.warn(`[Gemini Pro TTS:${geminiVoiceName}] Falling back to Neural Character TTS:`, msg.slice(0, 220));
     }
     return null;
   }
@@ -1649,20 +1713,32 @@ function writeAssSubtitleFile(
   ];
 
   if (hasCues) {
+    const maxTextWidthPx = Math.max(140, vidW - marginSide * 2);
+    const maxLineVisualChars = Math.max(14, Math.floor(maxTextWidthPx / Math.max(12, fontSizePx * 0.56)));
     const cleanCueList = cues
-      .map((cue) => ({
-        cue,
-        cleanText: (cue.text || '').replace(/\r?\n/g, ' ').replace(/[{}]/g, '').trim()
-      }))
+      .map((cue) => {
+        const cleanText = (cue.text || '').replace(/\r?\n/g, ' ').replace(/[{}]/g, '').trim();
+        const wrappedLines = wrapSubtitleTextForAss(cleanText, maxLineVisualChars, 3);
+        const longestLineVis = wrappedLines.reduce(
+          (max, ln) => Math.max(max, countVisualSubtitleChars(ln)),
+          0
+        );
+        return {
+          cue,
+          cleanText,
+          wrappedLines,
+          longestLineVis,
+          assWrappedText: wrappedLines.join('\\N') || cleanText
+        };
+      })
       .filter((item) => item.cleanText.length > 0);
 
-    const maxTextWidthPx = Math.max(140, vidW - marginSide * 2);
     // Calibrated per-font Pango px matching libass rendered glyphs inside bundled FONTS_DIR
     const pangoScale = fontMeta.pangoAssScale || 0.70;
     const pangoPx = Math.max(12, Math.round(fontSizePx * pangoScale));
     const measuredBoxes = isBoxBlack
       ? measureCueBoxesWithPango(
-          cleanCueList.map((i) => i.cleanText),
+          cleanCueList.map((i) => i.wrappedLines.join('\n')),
           pangoPx,
           maxTextWidthPx,
           fontMeta.pangoFontDesc
@@ -1673,22 +1749,37 @@ function writeAssSubtitleFile(
     const padY = Math.max(11, Math.round(fontSizePx * 0.24));
 
     for (let idx = 0; idx < cleanCueList.length; idx++) {
-      const { cue, cleanText } = cleanCueList[idx];
+      const { cue, wrappedLines, longestLineVis, assWrappedText } = cleanCueList[idx];
       const startStr = msToAssTime(cue.start_ms);
       const endStr = msToAssTime(Math.max(cue.start_ms + 300, cue.end_ms));
+      const lineCount = Math.max(1, wrappedLines.length);
+      const estBoxH = measuredBoxes[idx]
+        ? Math.max(Math.round(fontSizePx * 1.18 * lineCount), measuredBoxes[idx].h + padY * 2)
+        : Math.max(Math.round(fontSizePx * 1.18 * lineCount), Math.round(fontSizePx * 1.35 * lineCount));
+      const safePosY = clampAssSubtitlePosY(
+        posY,
+        estBoxH,
+        vidH,
+        Math.max(14, Math.round(vidH * 0.025))
+      );
+      const estLongestPx = longestLineVis * fontSizePx * 0.54;
+      const fscxTag =
+        estLongestPx > maxTextWidthPx
+          ? `\\fscx${Math.max(76, Math.floor((maxTextWidthPx / estLongestPx) * 100))}`
+          : '';
 
       if (isBoxBlack && measuredBoxes[idx]) {
-        const boxW = Math.min(Math.round(vidW * 0.96), measuredBoxes[idx].w + padX * 2);
-        const boxH = Math.max(Math.round(fontSizePx * 1.18), measuredBoxes[idx].h + padY * 2);
+        const boxW = Math.min(Math.round(vidW * 0.90), measuredBoxes[idx].w + padX * 2);
+        const boxH = estBoxH;
         const radius = Math.min(Math.floor(boxH / 2), Math.max(10, Math.round(fontSizePx * 0.30)));
         const pillPath = buildAssRoundedBoxPath(boxW, boxH, radius);
         lines.push(
-          `Dialogue: 0,${startStr},${endStr},BoxBg,,0,0,0,,{\\an5\\pos(${posX},${posY})\\p1}${pillPath}{\\p0}`
+          `Dialogue: 0,${startStr},${endStr},BoxBg,,0,0,0,,{\\an5\\pos(${posX},${safePosY})\\p1}${pillPath}{\\p0}`
         );
       }
 
       lines.push(
-        `Dialogue: 1,${startStr},${endStr},Default,,0,0,0,,{\\an5\\pos(${posX},${posY})\\q0}${cleanText}`
+        `Dialogue: 1,${startStr},${endStr},Default,,0,0,0,,{\\an5\\pos(${posX},${safePosY})\\q0${fscxTag}}${assWrappedText}`
       );
     }
   }
@@ -2616,7 +2707,8 @@ async function notifyTelegramKeyLimitAndSwitch(
 }
 
 async function executeWithGeminiKeyPool<T>(
-  runner: (ai: GoogleGenAI, keyRec: AdminApiKeyRecord) => Promise<T>
+  runner: (ai: GoogleGenAI, keyRec: AdminApiKeyRecord) => Promise<T>,
+  options?: { apiVersion?: string }
 ): Promise<{ result: T; keyRec: AdminApiKeyRecord } | null> {
   const initialState = loadApiKeyPoolState();
   const enabledCount = initialState.keys.filter(
@@ -2645,6 +2737,7 @@ async function executeWithGeminiKeyPool<T>(
 
     const ai = new GoogleGenAI({
       apiKey: selected.apiKey,
+      ...(options?.apiVersion ? { apiVersion: options.apiVersion } : {}),
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
     });
 
@@ -2721,7 +2814,8 @@ function hashUserApiKeyForCooldown(apiKey: string): string {
  */
 async function executeWithUserGeminiKeys<T>(
   rawKeys: string[],
-  runner: (ai: GoogleGenAI, keyIndex: number) => Promise<T>
+  runner: (ai: GoogleGenAI, keyIndex: number) => Promise<T>,
+  options?: { apiVersion?: string }
 ): Promise<{ result: T; keyIndex: number } | null> {
   const keys = sanitizeGeminiApiKeyList(rawKeys, 10);
   if (keys.length === 0) return null;
@@ -2745,6 +2839,7 @@ async function executeWithUserGeminiKeys<T>(
     const entry = ordered[i];
     const ai = new GoogleGenAI({
       apiKey: entry.key,
+      ...(options?.apiVersion ? { apiVersion: options.apiVersion } : {}),
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
     });
     try {
@@ -6373,24 +6468,34 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
 
       if (useGeminiPrimary) {
         try {
-          const runGeminiProTts = async (ai: GoogleGenAI, useAdminPoolMode: boolean) =>
+          const runGeminiProTts = async (ai: GoogleGenAI) =>
             await synthesizeGeminiProVoiceCuesWavBuffer(
               ai,
               finalCues,
               voiceDef.geminiVoice,
               jobId,
               safeDuration,
-              useAdminPoolMode
+              true
             );
-          const geminiTtsRun =
+          let geminiTtsResult =
             effectiveUserGeminiKeys.length > 0
-              ? await executeWithUserGeminiKeys(effectiveUserGeminiKeys, (ai) => runGeminiProTts(ai, false))
-              : callerIsAdmin
-                ? await executeWithGeminiKeyPool((ai) => runGeminiProTts(ai, true))
-                : null;
-          if (geminiTtsRun?.result) {
-            voiceoverWavBuffer = geminiTtsRun.result.wavBuffer;
-            finalCues = geminiTtsRun.result.syncedCues;
+              ? (
+                  await executeWithUserGeminiKeys(effectiveUserGeminiKeys, (ai) => runGeminiProTts(ai), {
+                    apiVersion: 'v1beta'
+                  })
+                )?.result || null
+              : null;
+          if (!geminiTtsResult && callerIsAdmin) {
+            geminiTtsResult =
+              (
+                await executeWithGeminiKeyPool((ai) => runGeminiProTts(ai), {
+                  apiVersion: 'v1beta'
+                })
+              )?.result || null;
+          }
+          if (geminiTtsResult) {
+            voiceoverWavBuffer = geminiTtsResult.wavBuffer;
+            finalCues = geminiTtsResult.syncedCues;
             finalScriptText = finalCues.map((c) => c.text).join(' ');
           }
         } catch {}
@@ -6417,26 +6522,36 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
 
       if (!voiceoverWavBuffer && !isFreeMode) {
         try {
-          const runGeminiFallbackTts = async (ai: GoogleGenAI, useAdminPoolMode: boolean) =>
+          const runGeminiFallbackTts = async (ai: GoogleGenAI) =>
             await synthesizeGeminiProVoiceCuesWavBuffer(
               ai,
               finalCues,
               voiceDef.geminiVoice,
               jobId,
               safeDuration,
-              useAdminPoolMode
+              true
             );
-          const geminiFallbackRun =
+          let geminiFallbackResult =
             effectiveUserGeminiKeys.length > 0
-              ? await executeWithUserGeminiKeys(effectiveUserGeminiKeys, (ai) =>
-                  runGeminiFallbackTts(ai, false)
-                )
-              : callerIsAdmin
-                ? await executeWithGeminiKeyPool((ai) => runGeminiFallbackTts(ai, true))
-                : null;
-          if (geminiFallbackRun?.result) {
-            voiceoverWavBuffer = geminiFallbackRun.result.wavBuffer;
-            finalCues = geminiFallbackRun.result.syncedCues;
+              ? (
+                  await executeWithUserGeminiKeys(
+                    effectiveUserGeminiKeys,
+                    (ai) => runGeminiFallbackTts(ai),
+                    { apiVersion: 'v1beta' }
+                  )
+                )?.result || null
+              : null;
+          if (!geminiFallbackResult && callerIsAdmin) {
+            geminiFallbackResult =
+              (
+                await executeWithGeminiKeyPool((ai) => runGeminiFallbackTts(ai), {
+                  apiVersion: 'v1beta'
+                })
+              )?.result || null;
+          }
+          if (geminiFallbackResult) {
+            voiceoverWavBuffer = geminiFallbackResult.wavBuffer;
+            finalCues = geminiFallbackResult.syncedCues;
             finalScriptText = finalCues.map((c) => c.text).join(' ');
           }
         } catch {}
@@ -9129,39 +9244,50 @@ Strict Video-Scan & Title Rules:
 
       let wavBuf: Buffer | null = null;
       let providerUsed = voiceDef.ttsEngineId;
+      let usedGeminiPro = false;
 
       if (wantsGeminiPreview && ttsCaller.userGeminiKeys.length > 0) {
         try {
-          const userPreviewRun = await executeWithUserGeminiKeys(ttsCaller.userGeminiKeys, async (ai) => {
-            return await synthesizeGeminiProVoiceWavBuffer(
-              ai,
-              sampleText,
-              voiceDef.geminiVoice,
-              jobId,
-              undefined,
-              false
-            );
-          });
+          const userPreviewRun = await executeWithUserGeminiKeys(
+            ttsCaller.userGeminiKeys,
+            async (ai) => {
+              return await synthesizeGeminiProVoiceWavBuffer(
+                ai,
+                sampleText,
+                voiceDef.geminiVoice,
+                jobId,
+                undefined,
+                true
+              );
+            },
+            { apiVersion: 'v1beta' }
+          );
           if (userPreviewRun?.result) {
             wavBuf = userPreviewRun.result.wavBuffer;
-            providerUsed = `user-gemini-tts:${voiceDef.geminiVoice}`;
+            providerUsed = `${userPreviewRun.result.modelUsed || 'user-gemini-tts'}:${voiceDef.geminiVoice}`;
+            usedGeminiPro = true;
           }
         } catch {}
-      } else if (wantsGeminiPreview && ttsCaller.isAdmin) {
+      }
+      if (!wavBuf && wantsGeminiPreview && ttsCaller.isAdmin) {
         try {
-          const geminiPreviewRun = await executeWithGeminiKeyPool(async (ai) => {
-            return await synthesizeGeminiProVoiceWavBuffer(
-              ai,
-              sampleText,
-              voiceDef.geminiVoice,
-              jobId,
-              undefined,
-              true
-            );
-          });
+          const geminiPreviewRun = await executeWithGeminiKeyPool(
+            async (ai) => {
+              return await synthesizeGeminiProVoiceWavBuffer(
+                ai,
+                sampleText,
+                voiceDef.geminiVoice,
+                jobId,
+                undefined,
+                true
+              );
+            },
+            { apiVersion: 'v1beta' }
+          );
           if (geminiPreviewRun?.result) {
             wavBuf = geminiPreviewRun.result.wavBuffer;
-            providerUsed = `gemini-3.8-flash-lite-tts:${voiceDef.geminiVoice}`;
+            providerUsed = `${geminiPreviewRun.result.modelUsed || 'gemini-3.8-flash-lite-tts'}:${voiceDef.geminiVoice}`;
+            usedGeminiPro = true;
           }
         } catch {}
       }
@@ -9195,7 +9321,9 @@ Strict Video-Scan & Title Rules:
       }
 
       const audioBase64 = wavBuf.toString('base64');
-      if (wavBuf.length > 44) {
+      // Only cache Pro preview under the `:gemini:` cache key if Gemini Pro TTS actually succeeded
+      const shouldCachePreview = wavBuf.length > 44 && (!canTryGemini || usedGeminiPro);
+      if (shouldCachePreview) {
         if (ttsPreviewCache.size >= 64) {
           const firstKey = ttsPreviewCache.keys().next().value;
           if (firstKey) ttsPreviewCache.delete(firstKey);
@@ -9214,7 +9342,8 @@ Strict Video-Scan & Title Rules:
         sample_text: sampleText,
         audio_base64: audioBase64,
         voice_engine: voiceDef.ttsEngineId,
-        tts_provider: providerUsed
+        tts_provider: providerUsed,
+        used_pro_voice: usedGeminiPro
       });
     } catch (error) {
       res.status(500).json({ ok: false, error: String(error) });
@@ -9357,12 +9486,22 @@ Strict Video-Scan & Title Rules:
         lastUpdated = rec.lastUpdated;
       }
     }
+    const isOwnerAdmin = isOwnerAdminEmail(targetEmail);
     const isEffectivePaid =
-      paidMode || totalCredits > 0 || Boolean(activePlanId && activePlanId !== 'free');
+      isOwnerAdmin ||
+      paidMode ||
+      totalCredits > 0 ||
+      Boolean(activePlanId && activePlanId !== 'free');
     return {
-      credits: isEffectivePaid ? Math.max(1, totalCredits) : 0,
+      credits: isEffectivePaid ? Math.max(1, totalCredits || 999999) : 0,
       paidMode: isEffectivePaid,
-      activePlanId: isEffectivePaid ? (activePlanId !== 'free' ? activePlanId : 'creator-pro') : 'free',
+      activePlanId: isOwnerAdmin
+        ? 'studio-unlimited'
+        : isEffectivePaid
+          ? activePlanId !== 'free'
+            ? activePlanId
+            : 'creator-pro'
+          : 'free',
       lastUpdated: lastUpdated || Date.now()
     };
   }
@@ -13952,33 +14091,49 @@ Strict Video-Scan & Title Rules:
         );
         if (userKeys.length > 0) {
           try {
-            const userRes = await executeWithUserGeminiKeys(userKeys, async (userAi) => {
-              return await synthesizeGeminiProVoiceWavBuffer(
-                userAi,
-                text,
-                geminiVoiceName,
-                tempId,
-                undefined,
-                false
-              );
-            });
+            const userRes = await executeWithUserGeminiKeys(
+              userKeys,
+              async (userAi) => {
+                return await synthesizeGeminiProVoiceWavBuffer(
+                  userAi,
+                  text,
+                  geminiVoiceName,
+                  tempId,
+                  undefined,
+                  true
+                );
+              },
+              { apiVersion: 'v1beta' }
+            );
             if (userRes?.result?.wavBuffer) return userRes.result.wavBuffer;
-          } catch {}
+          } catch (err) {
+            console.warn(
+              `[Dub Pro TTS:${geminiVoiceName}] User Gemini key pool failed:`,
+              err instanceof Error ? err.message.slice(0, 180) : String(err).slice(0, 180)
+            );
+          }
         }
         if (allowAdminPool === true) {
           try {
-            const poolRun = await executeWithGeminiKeyPool(async (ai) => {
-              return await synthesizeGeminiProVoiceWavBuffer(
-                ai,
-                text,
-                geminiVoiceName,
-                tempId,
-                undefined,
-                true
-              );
-            });
+            const poolRun = await executeWithGeminiKeyPool(
+              async (ai) => {
+                return await synthesizeGeminiProVoiceWavBuffer(
+                  ai,
+                  text,
+                  geminiVoiceName,
+                  tempId,
+                  undefined,
+                  true
+                );
+              },
+              { apiVersion: 'v1beta' }
+            );
             return poolRun?.result?.wavBuffer || null;
-          } catch {
+          } catch (err) {
+            console.warn(
+              `[Dub Pro TTS:${geminiVoiceName}] Admin Gemini key pool failed:`,
+              err instanceof Error ? err.message.slice(0, 180) : String(err).slice(0, 180)
+            );
             return null;
           }
         }
@@ -13988,6 +14143,29 @@ Strict Video-Scan & Title Rules:
         const cfg = loadR2Config();
         if (!cfg) return false;
         return await downloadR2ObjectToFile(cfg, r2ObjectKey, destPath);
+      },
+      uploadLocalVideoToR2: async (localPath, filenameHint, downloadFilename) => {
+        const cfg = loadR2Config();
+        if (!cfg || !fs.existsSync(localPath)) return null;
+        const outKey = buildR2ObjectKey(filenameHint || 'dub_recap.mp4', 'outputs');
+        return await uploadLocalFileToR2(cfg, localPath, outKey, 'video/mp4', downloadFilename);
+      },
+      signR2VideoDownloadUrl: async (objectKey, downloadFilename) => {
+        const cfg = loadR2Config();
+        if (!cfg || !objectKey) return null;
+        return await signExistingR2DownloadUrl(
+          cfg,
+          objectKey,
+          downloadFilename || 'dub_video_recap.mp4',
+          'video/mp4'
+        );
+      },
+      getR2Status: () => {
+        const cfg = loadR2Config();
+        return {
+          configured: Boolean(cfg),
+          mode: cfg ? 'r2_direct' : 'local_stream'
+        };
       },
       jobsTempDir: JOBS_TEMP_DIR
     })
@@ -14008,6 +14186,7 @@ Strict Video-Scan & Title Rules:
         vitePromise = createViteServer({
           server: {
             middlewareMode: true,
+            allowedHosts: true,
             hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer }
           },
           appType: 'spa'

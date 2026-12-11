@@ -1138,7 +1138,13 @@ export function buildOriginalRecapResizeExportPlan(params: {
   } else if (aspectRatio === 'original') {
     filterComplex = `[0:v]scale=${outW}:${outH}:flags=lanczos,setsar=1[vout]`;
   } else if (fitMode === 'crop') {
-    filterComplex = `[0:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},setsar=1[vout]`;
+    // When cropping a finished portrait (9:16) recap video to landscape (16:9), anchor vertically
+    // to keep the lower-middle frame (~52%..84%) visible so burned-in bottom subtitles stay inside the frame.
+    const isPortraitToLandscape = safeSrcH > safeSrcW && outW > outH;
+    const cropExpr = isPortraitToLandscape
+      ? `crop=${outW}:${outH}:(iw-${outW})/2:min(ih-${outH}\\,max(0\\,round(ih*0.84-${outH})))`
+      : `crop=${outW}:${outH}`;
+    filterComplex = `[0:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase,${cropExpr},setsar=1[vout]`;
   } else {
     // Downscale the background branch 4x before boxblur so 720p/1080p blur-pad uses ~16x less RAM & CPU
     // and never triggers container OOM restarts during post-recap video resizing.
@@ -3958,6 +3964,72 @@ export type SubtitleBoxMeasureFn = (
   pangoFontDesc: string
 ) => Array<{ w: number; h: number }>;
 
+export interface SubtitleContentRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export function resolveVideoEditContentRect(
+  sourceW: number,
+  sourceH: number,
+  editSettings:
+    | {
+        aspectRatio?: AspectRatioMode;
+        fitMode?: FramingFitMode;
+        padSize?: number;
+        padX?: number;
+        padY?: number;
+        outputHD?: boolean;
+      }
+    | undefined,
+  outW: number,
+  outH: number
+): SubtitleContentRect | undefined {
+  const aspectRatio: AspectRatioMode = editSettings?.aspectRatio || 'original';
+  const fitMode: FramingFitMode = editSettings?.fitMode === 'crop' ? 'crop' : 'pad';
+  if (aspectRatio === 'original' || fitMode === 'crop') {
+    return undefined;
+  }
+  const padLayout = computeAspectCanvasLayout(
+    Math.max(64, Math.round(sourceW || 720)),
+    Math.max(64, Math.round(sourceH || 1280)),
+    aspectRatio,
+    {
+      fitMode: 'pad',
+      padSize: editSettings?.padSize ?? 1,
+      padX: editSettings?.padX ?? 0,
+      padY: editSettings?.padY ?? 0,
+      outputHD: Boolean(editSettings?.outputHD)
+    }
+  );
+  if (!padLayout.needsAspectBlurPad) {
+    return undefined;
+  }
+  const scaleX = outW / Math.max(1, padLayout.outW);
+  const scaleY = outH / Math.max(1, padLayout.outH);
+  const rawX = padLayout.fgX * scaleX;
+  const rawY = padLayout.fgY * scaleY;
+  const rawW = padLayout.fgW * scaleX;
+  const rawH = padLayout.fgH * scaleY;
+  const visLeft = Math.max(0, Math.round(rawX));
+  const visTop = Math.max(0, Math.round(rawY));
+  const visRight = Math.min(outW, Math.round(rawX + rawW));
+  const visBottom = Math.min(outH, Math.round(rawY + rawH));
+  const visW = visRight - visLeft;
+  const visH = visBottom - visTop;
+  if (visW <= 0 || visH <= 0 || visW >= outW * 0.92) {
+    return undefined;
+  }
+  return {
+    x: visLeft,
+    y: visTop,
+    width: Math.max(120, visW),
+    height: Math.max(120, visH)
+  };
+}
+
 export interface OriginalRecapSubtitleStyleOptions {
   subtitlesEnabled?: boolean;
   fontStyle?: BurmeseFontStyle;
@@ -3970,6 +4042,103 @@ export interface OriginalRecapSubtitleStyleOptions {
   timedTexts?: TimedTextOverlay[];
   totalDurationSec?: number;
   measureBoxes?: SubtitleBoxMeasureFn;
+  contentRect?: SubtitleContentRect;
+}
+
+/**
+ * Wraps a Burmese or multilingual subtitle line into explicit ASS lines (`\N`) so `{\an5\pos(x,y)}`
+ * NEVER overflows past the left or right borders of 16:9, 9:16, 1:1, or 4:5 frames.
+ */
+export function wrapSubtitleTextForAss(
+  text: string,
+  maxVisualCharsPerLine: number,
+  maxLines = 3
+): string[] {
+  const clean = String(text || '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  const limit = Math.max(10, Math.floor(maxVisualCharsPerLine || 24));
+  if (countVisualSubtitleChars(clean) <= limit) {
+    return [clean];
+  }
+
+  const lines: string[] = [];
+  let remaining = clean;
+
+  while (remaining.length > 0 && lines.length < maxLines - 1) {
+    if (countVisualSubtitleChars(remaining) <= limit) {
+      lines.push(remaining);
+      remaining = '';
+      break;
+    }
+
+    // Balance across remaining lines so the last line isn't an orphan 2-char tail
+    const remVis = countVisualSubtitleChars(remaining);
+    const remLineBudget = Math.max(1, maxLines - lines.length);
+    const targetVis = Math.min(limit, Math.max(10, Math.ceil(remVis / Math.min(remLineBudget, Math.ceil(remVis / limit)))));
+
+    // Find the best space boundary near targetVis (within [60%..105%] of targetVis, never > limit)
+    let visCount = 0;
+    let bestSpaceIdx = -1;
+    let fallbackBaseIdx = -1;
+    for (let i = 0; i < remaining.length; i++) {
+      const ch = remaining[i];
+      const isZeroWidth = ZERO_WIDTH_SUBTITLE_MARKS_RE.test(ch);
+      ZERO_WIDTH_SUBTITLE_MARKS_RE.lastIndex = 0;
+      if (!isZeroWidth) visCount++;
+
+      if (ch === ' ' && visCount <= limit && visCount >= Math.max(6, Math.floor(targetVis * 0.55))) {
+        bestSpaceIdx = i;
+        if (visCount >= targetVis) break;
+      }
+      if (!isZeroWidth && visCount <= targetVis) {
+        fallbackBaseIdx = i + 1;
+      }
+      if (visCount > limit) break;
+    }
+
+    let splitIdx = bestSpaceIdx > 0 ? bestSpaceIdx : fallbackBaseIdx;
+    if (splitIdx <= 0 || splitIdx >= remaining.length) {
+      splitIdx = Math.max(1, Math.floor(remaining.length / 2));
+    }
+    // Never split right before a Myanmar combining mark / virama / subscript
+    while (splitIdx < remaining.length - 1 && /[\u102B-\u103F\u1056-\u1060]/.test(remaining[splitIdx])) {
+      splitIdx++;
+    }
+
+    const head = remaining.slice(0, splitIdx).trim();
+    const tail = remaining.slice(splitIdx).trim();
+    if (!head || !tail) {
+      lines.push(remaining);
+      remaining = '';
+      break;
+    }
+    lines.push(head);
+    remaining = tail;
+  }
+
+  if (remaining) {
+    lines.push(remaining);
+  }
+  return lines;
+}
+
+/**
+ * Clamps ASS vertical center coordinate (`\pos(x,y)` with `\an5`) so multi-line subtitle boxes
+ * NEVER clip outside the top or bottom border (especially critical on shorter 16:9 720px frames).
+ */
+export function clampAssSubtitlePosY(
+  rawPosY: number,
+  boxHeight: number,
+  frameHeight: number,
+  minEdgeMarginPx?: number
+): number {
+  const safeH = Math.max(240, Math.round(frameHeight || 720));
+  const safeBoxH = Math.max(20, Math.round(boxHeight || 48));
+  const edgePad = Math.max(12, Math.round(minEdgeMarginPx ?? safeH * 0.025));
+  const halfH = Math.ceil(safeBoxH / 2);
+  const minY = Math.min(Math.round(safeH / 2), halfH + edgePad);
+  const maxY = Math.max(minY, safeH - halfH - edgePad);
+  return Math.max(minY, Math.min(maxY, Math.round(rawPosY)));
 }
 
 /**
@@ -4028,20 +4197,59 @@ export function buildSubtitleAssText(
   const pangoFontDesc = fontMeta?.pangoFontDesc || (isMy ? 'Padauk Bold' : 'DejaVu Sans Bold');
   const pangoAssScale = fontMeta?.pangoAssScale || 0.70;
 
+  const rawRect = subtitleOptions?.contentRect;
+  const clampedRectX = rawRect
+    ? Math.max(0, Math.min(safeW - 120, Math.round(rawRect.x)))
+    : 0;
+  const clampedRectY = rawRect
+    ? Math.max(0, Math.min(safeH - 120, Math.round(rawRect.y)))
+    : 0;
+  const clampedRectW = rawRect
+    ? Math.max(120, Math.min(safeW - clampedRectX, Math.round(rawRect.width)))
+    : safeW;
+  const clampedRectH = rawRect
+    ? Math.max(120, Math.min(safeH - clampedRectY, Math.round(rawRect.height)))
+    : safeH;
+  const hasNarrowContentBox = Boolean(rawRect && clampedRectW < safeW * 0.92);
+  const effW = hasNarrowContentBox ? clampedRectW : safeW;
+  const effH = hasNarrowContentBox ? clampedRectH : safeH;
+
   const fontSize = computeAssSubtitleFontSize(
     typeof subtitleOptions?.fontSize === 'number' && Number.isFinite(subtitleOptions.fontSize)
       ? subtitleOptions.fontSize
       : 40,
-    safeW,
-    safeH
+    effW,
+    effH
   );
-
-  const marginH = Math.max(24, Math.round(safeW * 0.06));
-  const posX = Math.round(safeW / 2);
-  const posY = computeAlignedSubtitlePosY(subtitleOptions?.positionY, safeH);
 
   // Default to black rounded box (`box_black` with #000000) unless explicitly set to `outline_black`
   const isBoxStyle = subtitleOptions?.style !== 'outline_black';
+  const padX = hasNarrowContentBox
+    ? Math.max(10, Math.round(fontSize * 0.40))
+    : Math.max(16, Math.round(fontSize * 0.42));
+  const padY = hasNarrowContentBox
+    ? Math.max(6, Math.round(fontSize * 0.20))
+    : Math.max(9, Math.round(fontSize * 0.20));
+
+  const maxBoxRatio = effW >= effH ? 0.92 : 0.90;
+  const maxBoxW = Math.max(120, Math.round(effW * maxBoxRatio));
+
+  const marginH =
+    effW >= effH
+      ? Math.max(20, Math.round(effW * 0.04))
+      : Math.max(24, Math.round(effW * 0.06));
+  const narrowInnerMargin = hasNarrowContentBox
+    ? Math.max(8, Math.round((effW - maxBoxW) / 2) + (isBoxStyle ? padX : 6))
+    : marginH;
+  const styleMarginL = hasNarrowContentBox ? clampedRectX + narrowInnerMargin : marginH;
+  const styleMarginR = hasNarrowContentBox
+    ? Math.max(8, safeW - (clampedRectX + effW) + narrowInnerMargin)
+    : marginH;
+  const posX = hasNarrowContentBox
+    ? Math.round(clampedRectX + effW / 2)
+    : Math.round(safeW / 2);
+  const posY = computeAlignedSubtitlePosY(subtitleOptions?.positionY, safeH);
+
   const customBoxAss =
     hexToAssBgr(subtitleOptions?.boxColor || '#000000', '28') || '&H28000000';
   const customTextAss = hexToAssBgr(subtitleOptions?.textColor || '', '00');
@@ -4049,7 +4257,7 @@ export function buildSubtitleAssText(
   // Use BorderStyle=1 on Default for both modes; Box mode draws a smooth rounded pill on Layer 0 (BoxBg)
   const borderStyle = 1;
   const outlineWidth = isBoxStyle
-    ? Math.max(1.5, Number((fontSize * 0.04).toFixed(1)))
+    ? Math.max(1.2, Number((fontSize * 0.04).toFixed(1)))
     : 3;
   const shadowDepth = isBoxStyle ? 0 : 1;
   const outlineColour = isBoxStyle ? '&H00000000' : '&H00121212';
@@ -4078,7 +4286,7 @@ export function buildSubtitleAssText(
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
     `Style: BoxBg,Arial,20,${customBoxAss},&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1`,
-    `Style: Default,${fontName},${fontSize},${primaryColour},&H000000FF,${outlineColour},${backColour},${fontBold},0,0,0,100,100,0,0,${borderStyle},${outlineWidth},${shadowDepth},5,${marginH},${marginH},12,1`,
+    `Style: Default,${fontName},${fontSize},${primaryColour},&H000000FF,${outlineColour},${backColour},${fontBold},0,0,0,100,100,0,0,${borderStyle},${outlineWidth},${shadowDepth},5,${styleMarginL},${styleMarginR},12,1`,
     `Style: Watermark,DejaVu Sans,${wmSizePx},${wmPrimary},&H000000FF,${wmOutline},&H64000000,-1,0,0,0,100,100,0,0,1,2,1,5,12,12,12,1`,
     `Style: TimedText,${fontName},${Math.max(18, Math.round(safeH * 0.036))},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,5,12,12,12,1`,
     '',
@@ -4089,17 +4297,29 @@ export function buildSubtitleAssText(
   const events: string[] = [];
 
   if (subtitleOptions?.subtitlesEnabled !== false) {
-    // Match Original Recap cue length while enforcing single-line visual fit & strict non-overlapping timestamps
-    const assMaxChars = safeH > safeW ? 74 : 84;
-    const maxVisualChars = computeMaxVisualCharsForFrame(
-      safeW,
-      safeH,
+    const maxTextWidthPx = hasNarrowContentBox
+      ? Math.max(96, isBoxStyle ? maxBoxW - padX * 2 : maxBoxW - 12)
+      : Math.max(140, safeW - marginH * 2);
+    const pangoPx = Math.max(12, Math.round(fontSize * pangoAssScale));
+
+    // Match Original Recap cue length while enforcing visual fit inside active content box & non-overlapping timestamps
+    const assMaxChars = effH > effW ? 74 : 84;
+    const baseMaxVisualChars = computeMaxVisualCharsForFrame(
+      effW,
+      effH,
       fontSize,
-      marginH,
+      narrowInnerMargin,
       isBoxStyle
     );
+    const narrowPerLineChars = Math.max(
+      11,
+      Math.floor(maxTextWidthPx / Math.max(10, fontSize * 0.56))
+    );
+    const splitMaxVisualChars = hasNarrowContentBox
+      ? Math.max(28, Math.min(54, narrowPerLineChars * 2 + 4))
+      : baseMaxVisualChars;
     const shortAssTimeline = splitSubtitleTimelineItems(timeline, assMaxChars, {
-      maxVisualChars
+      maxVisualChars: splitMaxVisualChars
     });
 
     const preparedCues: Array<{ startStr: string; endStr: string; escapedText: string; rawText: string }> = [];
@@ -4129,52 +4349,137 @@ export function buildSubtitleAssText(
       });
     }
 
-    const maxTextWidthPx = Math.max(140, safeW - marginH * 2);
-    const pangoPx = Math.max(12, Math.round(fontSize * pangoAssScale));
+    // Calibrated Burmese visual character width per line so `{\an5\pos(x,y)}` NEVER spills past foreground bounds
+    const maxLineVisualChars = hasNarrowContentBox
+      ? narrowPerLineChars
+      : Math.max(
+          baseMaxVisualChars,
+          Math.floor(maxTextWidthPx / Math.max(12, fontSize * 0.50))
+        );
+    const wrapMaxLines = hasNarrowContentBox ? 4 : 3;
+    const buildWrappedCue = (c: { startStr: string; endStr: string; escapedText: string; rawText: string }, charLimit: number) => {
+      const wrappedLines = wrapSubtitleTextForAss(c.rawText, charLimit, wrapMaxLines);
+      const longestLineVis = wrappedLines.reduce(
+        (max, ln) => Math.max(max, countVisualSubtitleChars(ln)),
+        0
+      );
+      const assWrappedText = wrappedLines
+        .map((ln) =>
+          ln
+            .replace(/\\/g, '\\\\')
+            .replace(/\{/g, '(')
+            .replace(/\}/g, ')')
+            .trim()
+        )
+        .filter(Boolean)
+        .join('\\N');
+      return {
+        ...c,
+        wrappedLines,
+        longestLineVis,
+        assWrappedText: assWrappedText || c.escapedText
+      };
+    };
+    let wrappedCues = preparedCues.map((c) => buildWrappedCue(c, maxLineVisualChars));
+
     let measuredBoxes: Array<{ w: number; h: number }> = [];
-    if (isBoxStyle && preparedCues.length > 0) {
+    const shouldMeasure = (isBoxStyle || hasNarrowContentBox) && wrappedCues.length > 0;
+    if (shouldMeasure) {
       if (typeof subtitleOptions?.measureBoxes === 'function') {
         try {
           measuredBoxes = subtitleOptions.measureBoxes(
-            preparedCues.map((c) => c.rawText),
+            wrappedCues.map((c) => c.wrappedLines.join('\n')),
             pangoPx,
             maxTextWidthPx,
             pangoFontDesc
           );
+          // If any cue in a narrow padded frame still measures wider than maxTextWidthPx, tighten its line wrap once
+          if (hasNarrowContentBox && measuredBoxes.length === wrappedCues.length) {
+            const tightIndices: number[] = [];
+            for (let i = 0; i < measuredBoxes.length; i++) {
+              if (measuredBoxes[i].w > maxTextWidthPx && maxLineVisualChars > 11) {
+                const ratio = maxTextWidthPx / Math.max(1, measuredBoxes[i].w);
+                const tighterChars = Math.max(10, Math.floor(maxLineVisualChars * ratio * 0.92));
+                wrappedCues[i] = buildWrappedCue(preparedCues[i], tighterChars);
+                tightIndices.push(i);
+              }
+            }
+            if (tightIndices.length > 0) {
+              const remeasured = subtitleOptions.measureBoxes(
+                tightIndices.map((i) => wrappedCues[i].wrappedLines.join('\n')),
+                pangoPx,
+                maxTextWidthPx,
+                pangoFontDesc
+              );
+              if (remeasured.length === tightIndices.length) {
+                tightIndices.forEach((cueIdx, rIdx) => {
+                  measuredBoxes[cueIdx] = remeasured[rIdx];
+                });
+              }
+            }
+          }
         } catch {
           measuredBoxes = [];
         }
       }
-      if (measuredBoxes.length !== preparedCues.length) {
-        measuredBoxes = preparedCues.map((c) => {
-          const visChars = countVisualSubtitleChars(c.rawText);
+      if (measuredBoxes.length !== wrappedCues.length) {
+        measuredBoxes = wrappedCues.map((c) => {
+          const lineCount = Math.max(1, c.wrappedLines.length);
+          const estCharW = hasNarrowContentBox
+            ? Math.max(pangoPx * 0.68, fontSize * 0.56)
+            : Math.max(pangoPx * 0.62, fontSize * 0.50);
           const estW = Math.min(
             maxTextWidthPx,
-            Math.max(56, Math.round(visChars * pangoPx * 0.60))
+            Math.max(56, Math.round(c.longestLineVis * estCharW))
           );
-          const estH = Math.max(pangoPx + 6, Math.round(pangoPx * 1.40));
+          const estH = Math.max(pangoPx + 6, Math.round(pangoPx * 1.42 * lineCount));
           return { w: estW, h: estH };
         });
       }
     }
 
-    // Sleek, tight padding and smooth rounded corners (eliminates oversized square box wings)
-    const padX = Math.max(16, Math.round(fontSize * 0.42));
-    const padY = Math.max(9, Math.round(fontSize * 0.20));
+    for (let idx = 0; idx < wrappedCues.length; idx++) {
+      const cue = wrappedCues[idx];
+      const lineCount = Math.max(1, cue.wrappedLines.length);
+      const estBoxH = measuredBoxes[idx]
+        ? Math.max(Math.round(fontSize * 1.12 * lineCount), measuredBoxes[idx].h + padY * 2)
+        : Math.max(Math.round(fontSize * 1.18 * lineCount), Math.round(fontSize * 1.35 * lineCount));
+      const safePosY = clampAssSubtitlePosY(
+        posY,
+        estBoxH,
+        safeH,
+        Math.max(14, Math.round(safeH * 0.025))
+      );
 
-    for (let idx = 0; idx < preparedCues.length; idx++) {
-      const cue = preparedCues[idx];
+      // Horizontal scale safety clamp when actual measured width or unsplit visual length exceeds maxTextWidthPx
+      const actualMeasuredW =
+        typeof subtitleOptions?.measureBoxes === 'function' && measuredBoxes[idx]
+          ? measuredBoxes[idx].w
+          : 0;
+      const estOverflowPx =
+        actualMeasuredW > 0
+          ? actualMeasuredW
+          : cue.longestLineVis > maxLineVisualChars
+            ? Math.round((cue.longestLineVis / Math.max(1, maxLineVisualChars)) * maxTextWidthPx)
+            : 0;
+      const minFscx = hasNarrowContentBox ? 58 : 76;
+      const fscxTag =
+        estOverflowPx > maxTextWidthPx
+          ? `\\fscx${Math.max(minFscx, Math.floor((maxTextWidthPx / estOverflowPx) * 100))}`
+          : '';
+
       if (isBoxStyle && measuredBoxes[idx]) {
-        const boxW = Math.min(Math.round(safeW * 0.94), measuredBoxes[idx].w + padX * 2);
-        const boxH = Math.max(Math.round(fontSize * 1.12), measuredBoxes[idx].h + padY * 2);
-        const radius = Math.min(Math.floor(boxH / 2), Math.max(12, Math.round(fontSize * 0.34)));
+        const clampedTextW = Math.min(maxTextWidthPx, measuredBoxes[idx].w);
+        const boxW = Math.min(maxBoxW, clampedTextW + padX * 2);
+        const boxH = estBoxH;
+        const radius = Math.min(Math.floor(boxH / 2), Math.max(10, Math.round(fontSize * 0.34)));
         const pillPath = buildAssRoundedBoxPath(boxW, boxH, radius);
         events.push(
-          `Dialogue: 0,${cue.startStr},${cue.endStr},BoxBg,,0,0,0,,{\\an5\\pos(${posX},${posY})\\p1}${pillPath}{\\p0}`
+          `Dialogue: 0,${cue.startStr},${cue.endStr},BoxBg,,0,0,0,,{\\an5\\pos(${posX},${safePosY})\\p1}${pillPath}{\\p0}`
         );
       }
       events.push(
-        `Dialogue: 1,${cue.startStr},${cue.endStr},Default,,0,0,0,,{\\an5\\pos(${posX},${posY})\\q0}${cue.escapedText}`
+        `Dialogue: 1,${cue.startStr},${cue.endStr},Default,,0,0,0,,{\\an5\\pos(${posX},${safePosY})\\q0${fscxTag}}${cue.assWrappedText}`
       );
     }
   }

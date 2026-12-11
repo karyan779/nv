@@ -58,6 +58,7 @@ import {
   parseFfmpegSilenceIntervals,
   computeBatchSentenceSplitPoints,
   buildOriginalRecapVideoEditFilters,
+  resolveVideoEditContentRect,
   resolveSafeRenderOutputFps,
   resolveSafeWorkingDimensions,
   resolveFfmpegRenderSpeedProfile,
@@ -2763,6 +2764,13 @@ Expand the chronological narration to cover the ENTIRE ${probe.durationSec.toFix
 
     if (shouldWriteAss) {
       try {
+        const subContentRect = resolveVideoEditContentRect(
+          probe.width,
+          probe.height,
+          input.editSettings,
+          outputEditPlan.outW,
+          outputEditPlan.outH
+        );
         const assContent = buildSubtitleAssText(
           subtitleTimeline,
           outputEditPlan.outW,
@@ -2781,6 +2789,7 @@ Expand the chronological narration to cover the ENTIRE ${probe.durationSec.toFix
             totalDurationSec: isOriginalMode
               ? Math.max(assembled.durationSec, probe.durationSec)
               : assembled.durationSec,
+            contentRect: subContentRect,
             measureBoxes: measureOriginalRecapCueBoxesWithPango
           }
         );

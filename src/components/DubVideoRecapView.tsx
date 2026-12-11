@@ -55,6 +55,7 @@ import {
 } from '../utils/recapEngine';
 import { DubVideoEditStudio } from './DubVideoEditStudio';
 import { DubVoiceSelectorPanel } from './DubVoiceSelectorPanel';
+import { SrtPromptDubStudioPage } from './SrtPromptDubStudioPage';
 import { uploadVideoDirect } from '../utils/r2ClientUpload';
 import { downloadVerifiedMp4File } from '../utils/mp4Download';
 import { setAndroidBackgroundKeepAlive } from '../utils/androidOnDeviceBridge';
@@ -83,6 +84,9 @@ interface PublicDubJob extends Omit<DubVideoRecapJobRecord, 'voiceClips' | 'part
   sourceVideoStreamUrl?: string;
   masterNarrationUrl?: string;
   outputMp4Url?: string;
+  r2OutputKey?: string;
+  r2OutputUrl?: string;
+  storageMode?: 'r2_direct' | 'local_stream';
   outputSrtUrl?: string;
   outputVttUrl?: string;
   voiceClips: Array<DubVoiceClipRecord & { audioUrl?: string }>;
@@ -97,6 +101,8 @@ interface DubFeatureConfig {
   geminiModels: DubGeminiModelOption[];
   assemblyAiDefaultModel: string;
   maxGeminiPoolKeys: number;
+  r2Configured?: boolean;
+  storageMode?: 'r2_direct' | 'local_stream';
   defaultVoiceConfig: DubVoiceConfig;
   defaultEditSettings: DubEditSettings;
   voices: Array<{
@@ -118,7 +124,15 @@ interface DubVideoRecapViewProps {
   onNavigateToWallet?: () => void;
 }
 
-type ActiveScreen = 'hub' | 'import' | 'edit' | 'transcription' | 'translation' | 'voice' | 'render';
+type ActiveScreen =
+  | 'hub'
+  | 'import'
+  | 'edit'
+  | 'transcription'
+  | 'translation'
+  | 'voice'
+  | 'render'
+  | 'srt_prompt_studio';
 type HubStepStatus = 'completed' | 'waiting' | 'running' | 'failed' | 'locked';
 
 function formatMsShort(ms: number): string {
@@ -202,6 +216,7 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
   // Instant local blob preview URLs keyed by jobId (for zero-latency video playback right after upload)
   const [localPreviewUrls, setLocalPreviewUrls] = useState<Record<string, string>>({});
   const localPreviewUrlsRef = useRef<Record<string, string>>({});
+  const [r2PreviewFallbackJobIds, setR2PreviewFallbackJobIds] = useState<Record<string, boolean>>({});
 
   // Hub & Step sub-screen navigation
   const [activeScreen, setActiveScreen] = useState<ActiveScreen>('hub');
@@ -258,6 +273,7 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
   } | null>(null);
   const [projectNameInput, setProjectNameInput] = useState<string>('');
   const [betterAutoModeDraft, setBetterAutoModeDraft] = useState<boolean>(true);
+  const [autoCutRecapDraft, setAutoCutRecapDraft] = useState<boolean>(false);
   const [importAutoStyle, setImportAutoStyle] = useState<DubScriptStyle>('retell');
   const [importVoiceId, setImportVoiceId] = useState<string>('female');
 
@@ -502,6 +518,7 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
     opts?: {
       projectName?: string;
       betterAutoMode?: boolean;
+      autoCutRecap?: boolean;
       scriptStyle?: DubScriptStyle;
       voiceId?: string;
     }
@@ -513,6 +530,8 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
     const chosenStyle = opts?.scriptStyle || importAutoStyle || 'retell';
     const chosenBetterAuto =
       typeof opts?.betterAutoMode === 'boolean' ? opts.betterAutoMode : betterAutoModeDraft;
+    const chosenAutoCut =
+      typeof opts?.autoCutRecap === 'boolean' ? opts.autoCutRecap : autoCutRecapDraft;
     const chosenVoiceId = opts?.voiceId || importVoiceId || 'female';
     const chosenName = (opts?.projectName ?? projectNameInput).trim() || undefined;
 
@@ -526,7 +545,7 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
           }
         },
         'recap',
-        false
+        true
       );
       setUploadPct(95);
       setStatusBanner({ kind: 'info', text: 'Inspecting video & creating project...' });
@@ -539,6 +558,7 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
           fileName: file.name,
           projectName: chosenName,
           betterAutoMode: chosenBetterAuto,
+          autoCutRecap: chosenAutoCut,
           scriptStyle: chosenStyle,
           executionMode: 'auto',
           aiModelMode: 'auto',
@@ -1264,11 +1284,30 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
   };
 
   const handleDownloadMp4 = async () => {
-    if (!activeJob?.outputMp4Url) return;
+    if (!activeJob?.outputMp4Url && !activeJob?.r2OutputUrl) return;
     setMp4DownloadPct(5);
+    const desiredName = stripExtension(activeJob.sourceVideoName) + '_dub_recap';
+    try {
+      const { res, data } = await apiFetch(
+        `/api/dub-video-recap/jobs/${encodeURIComponent(activeJob.jobId)}/export/mp4/download-url?name=${encodeURIComponent(desiredName)}`,
+        { method: 'GET', cache: 'no-store' }
+      );
+      if (res.ok && data?.ok && data.storage === 'r2' && typeof data.url === 'string' && /^https?:\/\//i.test(data.url)) {
+        setMp4DownloadPct(100);
+        playUiSound('success');
+        setStatusBanner({ kind: 'ok', text: 'Cloudflare R2 MP4 download started!' });
+        window.location.assign(data.url);
+        setTimeout(() => setMp4DownloadPct(0), 1500);
+        return;
+      }
+    } catch {
+      // Fall back to local verified MP4 download below
+    }
+
+    const fallbackUrl = activeJob.outputMp4Url || activeJob.r2OutputUrl || '';
     const ok = await downloadVerifiedMp4File({
-      videoUrl: activeJob.outputMp4Url,
-      rawTitle: stripExtension(activeJob.sourceVideoName) + '_dub_recap',
+      videoUrl: fallbackUrl,
+      rawTitle: desiredName,
       fallbackFilename: 'dub_video_recap',
       onProgress: (p) => setMp4DownloadPct(p)
     });
@@ -1299,8 +1338,11 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
   };
 
   const handleShareOutput = async () => {
-    if (!activeJob?.outputMp4Url) return;
-    const fullUrl = `${window.location.origin}${activeJob.outputMp4Url}`;
+    if (!activeJob?.outputMp4Url && !activeJob?.r2OutputUrl) return;
+    const fullUrl =
+      activeJob.r2OutputUrl && /^https?:\/\//i.test(activeJob.r2OutputUrl)
+        ? activeJob.r2OutputUrl
+        : `${window.location.origin}${activeJob.outputMp4Url}`;
     if (typeof navigator.share === 'function') {
       try {
         await navigator.share({
@@ -1323,8 +1365,11 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
   const effectiveSourceVideoUrl = activeJob
     ? localPreviewUrls[activeJob.jobId] || activeJob.sourceVideoStreamUrl
     : undefined;
+  const effectiveOutputMp4Url = activeJob
+    ? (!r2PreviewFallbackJobIds[activeJob.jobId] && activeJob.r2OutputUrl) || activeJob.outputMp4Url
+    : undefined;
   const hubVideoUrl = activeJob
-    ? activeJob.outputMp4Url || effectiveSourceVideoUrl
+    ? effectiveOutputMp4Url || effectiveSourceVideoUrl
     : undefined;
 
   const longTranscriptSuggestions = useMemo(() => {
@@ -1594,6 +1639,51 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
           )}
         </div>
 
+        {/* Dedicated Flow Switch: SRT Prompt Dub Studio (ON / OFF Toggle) */}
+        <div
+          data-testid="dub-open-srt-prompt-studio-card"
+          className="rounded-2xl border border-teal-500/40 bg-gradient-to-r from-teal-500/[0.07] via-white to-white dark:from-teal-500/[0.10] dark:via-[#141A24] dark:to-[#111720] px-4 py-3.5 space-y-1.5"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-teal-600 text-white">
+                <FileText className="size-5" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-extrabold text-stone-900 dark:text-white truncate">
+                  {uiLang === 'my'
+                    ? 'SRT Prompt Dub Studio'
+                    : 'SRT Prompt Dub Studio'}
+                </p>
+                <p className="text-[11px] text-stone-500 dark:text-slate-400 truncate">
+                  {uiLang === 'my'
+                    ? 'ON ဖွင့်ရင် Paid Mod Edit + Thumbnail + Prompt/SRT + Free AI Voice + R2 စာမျက်နှာသို့ ရောက်မည်'
+                    : 'Toggle ON for Paid Mod Edit + Intro Thumbnail + Prompt/.SRT + Microsoft Free AI + Cloudflare R2'}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="font-mono text-[10px] font-bold uppercase text-stone-500 dark:text-slate-400">
+                OFF
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={false}
+                aria-label="Enable SRT Prompt Dub Studio"
+                data-testid="dub-srt-prompt-studio-switch"
+                onClick={() => {
+                  playUiSound('select');
+                  setActiveScreen('srt_prompt_studio');
+                }}
+                className="relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border-2 border-transparent bg-stone-300 dark:bg-slate-700 hover:bg-teal-500/80 transition-colors cursor-pointer"
+              >
+                <span className="pointer-events-none block size-5.5 translate-x-0.5 rounded-full bg-white shadow-sm transition-transform" />
+              </button>
+            </div>
+          </div>
+        </div>
+
         <p className="text-[11px] font-bold uppercase tracking-[0.14em] text-stone-500 dark:text-slate-400">
           VIDEO
         </p>
@@ -1797,6 +1887,47 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
           )}
         </div>
 
+        {/* ✂️ AUTO-CUT RECAP MODE (Voice-First Silence Removal & Tight Scene Sync) */}
+        <div className="rounded-2xl border border-teal-500/30 bg-gradient-to-r from-teal-500/[0.06] via-white to-white dark:from-teal-500/[0.09] dark:via-[#141A24] dark:to-[#111720] p-4 space-y-2">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Scissors className="size-4.5 text-teal-500 shrink-0" />
+              <div className="min-w-0">
+                <span className="text-[14px] font-extrabold tracking-wide text-stone-900 dark:text-white">
+                  {uiLang === 'my' ? 'AUTO-CUT RECAP' : 'AUTO-CUT RECAP MODE'}
+                </span>
+                <span className="ml-2 inline-block rounded-md bg-teal-500/15 px-2 py-0.5 text-[10px] font-bold text-teal-700 dark:text-teal-300">
+                  {uiLang === 'my' ? 'အခန်းလွတ် Auto ဖြတ်' : 'Voice-First Sync'}
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoCutRecapDraft}
+              data-testid="dub-import-autocut-switch"
+              onClick={() => {
+                playUiSound('select');
+                setAutoCutRecapDraft((v) => !v);
+              }}
+              className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border-2 border-transparent transition-colors cursor-pointer ${
+                autoCutRecapDraft ? 'bg-teal-500' : 'bg-stone-300 dark:bg-slate-700'
+              }`}
+            >
+              <span
+                className={`pointer-events-none block size-5.5 rounded-full bg-white shadow-sm transition-transform ${
+                  autoCutRecapDraft ? 'translate-x-5' : 'translate-x-0.5'
+                }`}
+              />
+            </button>
+          </div>
+          <p className="text-[11px] text-stone-500 dark:text-slate-400 leading-relaxed">
+            {uiLang === 'my'
+              ? 'ဖွင့်ထားရင် စကားမပြောတဲ့ အခန်းလွတ်တွေကို အလိုလိုဖြတ်ထုတ်ပြီး မြန်မာအသံအရှည်အတိုင်း Video နဲ့ Subtitle ကို ကွက်တိချုံ့ဆက်ပေးပါမယ် (ဥပမာ 0:44 → 0:21)။'
+              : 'Automatically cuts silent dead-air scenes and trims/fits each video clip 1:1 to the Burmese narration so Video, Voice, and Subtitles stay tightly locked (e.g. 0:44 → 0:21).'}
+          </p>
+        </div>
+
         {/* Create Project CTA (Exact Screenshot Match) */}
         <button
           type="button"
@@ -1815,6 +1946,7 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
             void handleImportVideoFile(pendingImportFile, {
               projectName: projectNameInput,
               betterAutoMode: betterAutoModeDraft,
+              autoCutRecap: autoCutRecapDraft,
               scriptStyle: importAutoStyle,
               voiceId: importVoiceId
             });
@@ -1866,6 +1998,12 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
             <Key className="size-3.5 text-amber-500" />
             <span>Gemini Pool ({geminiPool.length}/{config?.maxGeminiPoolKeys || 10})</span>
           </button>
+          {config?.r2Configured && (
+            <span className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-teal-500/30 bg-teal-500/10 px-3 text-xs font-semibold text-teal-700 dark:text-teal-300">
+              <Zap className="size-3.5" />
+              <span>Cloudflare R2 Ready</span>
+            </span>
+          )}
         </div>
       </div>
     );
@@ -2050,6 +2188,19 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
         </div>
       )}
 
+      {activeScreen === 'srt_prompt_studio' ? (
+        <SrtPromptDubStudioPage
+          uiLang={uiLang}
+          userTier={userTier}
+          isOwnerAdmin={isOwnerAdmin}
+          onBack={() => setActiveScreen(activeJob ? 'hub' : 'import')}
+          onNavigateToWallet={onNavigateToWallet}
+          onJobCreatedOrUpdated={(updatedJob) => {
+            const asPublic = updatedJob as PublicDubJob;
+            setJobs((prev) => [asPublic, ...prev.filter((j) => j.jobId !== asPublic.jobId)]);
+          }}
+        />
+      ) : (
       <div
         className={`mx-auto space-y-4 ${
           activeScreen === 'render' || activeScreen === 'edit'
@@ -2262,6 +2413,29 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
 
               {/* Right Overflow Menu */}
               <div className="relative flex items-center gap-2 shrink-0">
+                <div
+                  data-testid="dub-hub-open-srt-prompt-studio"
+                  className="inline-flex h-10 items-center gap-2 rounded-xl border border-teal-500/40 bg-white dark:bg-[#111720] px-2.5"
+                >
+                  <span className="text-[11px] font-extrabold text-teal-700 dark:text-teal-300 whitespace-nowrap">
+                    SRT Studio
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={false}
+                    aria-label="Enable SRT Prompt Dub Studio"
+                    data-testid="dub-hub-srt-studio-switch"
+                    onClick={() => {
+                      playUiSound('select');
+                      setActiveScreen('srt_prompt_studio');
+                    }}
+                    className="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border-2 border-transparent bg-stone-300 dark:bg-slate-700 hover:bg-teal-500/80 transition-colors cursor-pointer"
+                  >
+                    <span className="pointer-events-none block size-5 translate-x-0.5 rounded-full bg-white shadow-sm transition-transform" />
+                  </button>
+                </div>
+
                 <button
                   type="button"
                   disabled={busyAction === 'import'}
@@ -2295,6 +2469,17 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
                       onClick={() => setShowOverflowMenu(false)}
                     />
                     <div className="absolute right-0 top-12 z-50 w-64 rounded-2xl border border-stone-200 dark:border-slate-800 bg-white dark:bg-[#131922] p-2 shadow-xl space-y-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowOverflowMenu(false);
+                          setActiveScreen('srt_prompt_studio');
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-xs font-semibold text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 cursor-pointer"
+                      >
+                        <FileText className="size-4 text-teal-500" />
+                        <span>SRT Prompt Dub Studio</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -2402,6 +2587,15 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
                         onError={() => {
                           if (
                             activeJob &&
+                            activeJob.r2OutputUrl &&
+                            hubVideoUrl === activeJob.r2OutputUrl &&
+                            !r2PreviewFallbackJobIds[activeJob.jobId]
+                          ) {
+                            setR2PreviewFallbackJobIds((prev) => ({ ...prev, [activeJob.jobId]: true }));
+                            return;
+                          }
+                          if (
+                            activeJob &&
                             localPreviewUrls[activeJob.jobId] &&
                             hubVideoUrl === localPreviewUrls[activeJob.jobId]
                           ) {
@@ -2425,9 +2619,9 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
                         {formatClockBadge(activeJob.inspection.durationMs)}
                       </div>
                     )}
-                    {activeJob.outputMp4Url && (
+                    {effectiveOutputMp4Url && (
                       <div className="pointer-events-none absolute top-3 right-3 rounded-lg bg-teal-600/90 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-white">
-                        Rendered MP4
+                        {activeJob.r2OutputKey ? 'R2 MP4 Ready' : 'Rendered MP4'}
                       </div>
                     )}
                   </div>
@@ -2946,6 +3140,47 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
               </div>
             )}
 
+            {/* Auto-Cut Recap Mode Quick Toggle in Edit Studio */}
+            <div className="rounded-2xl border border-teal-500/30 bg-teal-500/[0.06] dark:bg-teal-500/[0.08] px-4 py-3 flex items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Scissors className="size-4 text-teal-600 dark:text-teal-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <p className="text-xs font-extrabold text-stone-900 dark:text-white">
+                    {uiLang === 'my'
+                      ? 'Auto-Cut Recap Mode (အခန်းလွတ် Auto ဖြတ် · Voice-Sync)'
+                      : 'Auto-Cut Recap Mode (Remove Silent Gaps · Voice-First Sync)'}
+                  </p>
+                  <p className="text-[11px] text-stone-600 dark:text-slate-400 mt-0.5">
+                    {uiLang === 'my'
+                      ? 'စကားမပြောတဲ့ အခန်းလွတ်တွေကို အလိုလိုဖြတ်ပြီး မြန်မာအသံနဲ့ ဗီဒီယို+စာတန်း ကွက်တိချုံ့ဆက်ပေးမည်'
+                      : 'Removes silent gaps and fits every video cut 1:1 to Burmese voice clips with zero subtitle drift'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={Boolean(editSettingsDraft.autoCutRecap)}
+                data-testid="dub-edit-autocut-switch"
+                onClick={() => {
+                  playUiSound('select');
+                  setEditSettingsDraft((prev) => ({
+                    ...prev,
+                    autoCutRecap: !prev.autoCutRecap
+                  }));
+                }}
+                className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border-2 border-transparent transition-colors cursor-pointer ${
+                  editSettingsDraft.autoCutRecap ? 'bg-teal-500' : 'bg-stone-300 dark:bg-slate-700'
+                }`}
+              >
+                <span
+                  className={`pointer-events-none block size-5.5 rounded-full bg-white shadow-sm transition-transform ${
+                    editSettingsDraft.autoCutRecap ? 'translate-x-5' : 'translate-x-0.5'
+                  }`}
+                />
+              </button>
+            </div>
+
             <DubVideoEditStudio
               uiLang={uiLang}
               videoFileUrl={effectiveSourceVideoUrl || null}
@@ -3462,9 +3697,24 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
                     <p className="text-sm font-medium text-stone-800 dark:text-slate-100">
                       {activeJob.aiModelMode === 'auto'
                         ? 'Auto (အကောင်းဆုံး model ကို အလိုလို ရွေးမယ်)'
-                        : activeJob.selectedModelId}
+                        : `${activeJob.selectedModelId} (Manual · အလိုလိုမပြောင်း)`}
                     </p>
                   </button>
+                  {activeJob.aiModelMode === 'manual' && (
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+                      <span>Model ကျပ်နေရင် (503) အခြား Model အလိုလိုပြောင်းနိုင်အောင် Auto ထားသုံးပါ</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playUiSound('select');
+                          patchJobSettings({ aiModelMode: 'auto' }, true);
+                        }}
+                        className="shrink-0 rounded-lg bg-amber-500 px-2.5 py-1 font-bold text-slate-950 hover:bg-amber-400 cursor-pointer"
+                      >
+                        Auto ပြောင်းမယ်
+                      </button>
+                    </div>
+                  )}
 
                   {/* Keep test-id select synced silently for automated DOM inspection */}
                   <select
@@ -4146,9 +4396,25 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
 
             {activeJob.voiceClips && activeJob.voiceClips.length > 0 && (
               <div className="rounded-2xl border border-stone-200/90 dark:border-slate-800/90 bg-white dark:bg-[#111720] p-4 sm:p-5 space-y-3">
-                <h3 className="text-sm font-bold text-stone-900 dark:text-white">
-                  Voice Clips ({activeJob.voiceClips.length})
-                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-stone-900 dark:text-white">
+                    Voice Clips ({activeJob.voiceClips.length})
+                  </h3>
+                  {activeJob.voiceConfig?.engine === 'gemini_pro' && (
+                    <span className="text-[11px] font-bold font-mono tabular-nums text-amber-600 dark:text-amber-400">
+                      PRO AI {activeJob.voiceClips.filter((c) => c.engine === 'gemini_pro').length}/
+                      {activeJob.voiceClips.length}
+                    </span>
+                  )}
+                </div>
+                {activeJob.voiceConfig?.engine === 'gemini_pro' &&
+                  activeJob.voiceClips.some((c) => c.engine !== 'gemini_pro') && (
+                    <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] font-medium text-amber-800 dark:text-amber-200">
+                      {uiLang === 'my'
+                        ? `Pro AI Voice အချို့အပိုင်းများ (${activeJob.voiceClips.filter((c) => c.engine !== 'gemini_pro').length}/${activeJob.voiceClips.length}) ရိုးရိုးအသံသို့ ပြောင်းသွားပါသည် — ${activeJob.voiceClips.find((c) => c.fallbackReason)?.fallbackReason || 'Gemini API Key သို့မဟုတ် Quota ကို စစ်ဆေးပြီး Generate & Align Voices ပြန်နှိပ်ပါ။'}`
+                        : `Some clips (${activeJob.voiceClips.filter((c) => c.engine !== 'gemini_pro').length}/${activeJob.voiceClips.length}) fell back to standard Edge voice — ${activeJob.voiceClips.find((c) => c.fallbackReason)?.fallbackReason || 'check your Gemini API key/quota and click Generate & Align Voices again.'}`}
+                    </div>
+                  )}
                 <div className="max-h-[420px] overflow-y-auto space-y-2 pr-1">
                   {activeJob.voiceClips.map((clip) => (
                     <div
@@ -4170,6 +4436,15 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
                         >
                           · {clip.shortened ? 'SHORTENED' : clip.status}
                         </span>
+                        {clip.engine === 'gemini_pro' ? (
+                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-extrabold text-amber-700 dark:text-amber-300">
+                            PRO AI
+                          </span>
+                        ) : clip.fallbackReason ? (
+                          <span className="rounded bg-stone-200/80 dark:bg-slate-800 px-1.5 py-0.5 text-[9px] font-bold text-stone-600 dark:text-slate-400">
+                            FALLBACK
+                          </span>
+                        ) : null}
                         <span className="text-stone-500 dark:text-slate-400">
                           Slot {(clip.targetDurationMs / 1000).toFixed(1)}s · Clip{' '}
                           {(clip.actualDurationMs / 1000).toFixed(1)}s · {clip.speedApplied.toFixed(2)}x
@@ -4243,6 +4518,48 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
 
             {/* Render & Export Card */}
             <div className="rounded-2xl border border-stone-200/90 dark:border-slate-800/90 bg-white dark:bg-[#111720] p-4 sm:p-5 space-y-4">
+              {/* Auto-Cut Recap Mode Toggle right above Render */}
+              <div className="rounded-xl border border-teal-500/30 bg-teal-500/[0.06] px-3.5 py-2.5 flex items-center justify-between gap-3">
+                <div className="flex items-start gap-2 min-w-0">
+                  <Scissors className="size-4 text-teal-600 dark:text-teal-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-extrabold text-stone-900 dark:text-white">
+                      {uiLang === 'my'
+                        ? 'Auto-Cut Recap Mode (အခန်းလွတ် Auto ဖြတ်မည်)'
+                        : 'Auto-Cut Recap Mode (Voice-First Smart Cut)'}
+                    </p>
+                    <p className="text-[11px] text-stone-500 dark:text-slate-400">
+                      {uiLang === 'my'
+                        ? 'ဖွင့်ပြီး Render နှိပ်ရင် စကားမပြောတဲ့အချိန်တွေဖြတ်ပြီး Voice + Video + Subtitle ကွက်တိထုတ်ပေးပါမယ်'
+                        : 'Cuts silent gaps and syncs every video clip 1:1 to voice duration & subtitles on render'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={Boolean(editSettingsDraft.autoCutRecap)}
+                  data-testid="dub-render-autocut-switch"
+                  disabled={busyAction === 'render' || isJobRunning}
+                  onClick={() => {
+                    playUiSound('select');
+                    setEditSettingsDraft((prev) => ({
+                      ...prev,
+                      autoCutRecap: !prev.autoCutRecap
+                    }));
+                  }}
+                  className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border-2 border-transparent transition-colors cursor-pointer disabled:opacity-50 ${
+                    editSettingsDraft.autoCutRecap ? 'bg-teal-500' : 'bg-stone-300 dark:bg-slate-700'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none block size-5.5 rounded-full bg-white shadow-sm transition-transform ${
+                      editSettingsDraft.autoCutRecap ? 'translate-x-5' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
@@ -4386,16 +4703,40 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
                 </button>
               </div>
 
-              {activeJob.outputMp4Url && (
+              {effectiveOutputMp4Url && (
                 <div className="rounded-xl border border-teal-500/30 bg-teal-500/[0.05] p-3 space-y-2">
-                  <p className="text-xs font-bold text-teal-700 dark:text-teal-300 flex items-center gap-1.5">
-                    <CheckCircle2 className="size-4" />
-                    <span>Final Verified MP4 Ready</span>
-                  </p>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-bold text-teal-700 dark:text-teal-300 flex items-center gap-1.5">
+                      <CheckCircle2 className="size-4" />
+                      <span>
+                        Final Verified MP4 Ready
+                        {activeJob.editSettings?.autoCutRecap &&
+                        activeJob.inspection?.durationMs &&
+                        activeJob.outputDurationMs
+                          ? ` · Auto-Cut (${formatClockBadge(activeJob.inspection.durationMs)} → ${formatClockBadge(activeJob.outputDurationMs)})`
+                          : ''}
+                      </span>
+                    </p>
+                    {activeJob.r2OutputKey && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-teal-500/35 bg-teal-500/15 px-2 py-0.5 text-[10px] font-bold text-teal-700 dark:text-teal-300">
+                        <Zap className="size-3" />
+                        Cloudflare R2
+                      </span>
+                    )}
+                  </div>
                   <video
                     controls
                     playsInline
-                    src={activeJob.outputMp4Url}
+                    src={effectiveOutputMp4Url}
+                    onError={() => {
+                      if (
+                        activeJob.r2OutputUrl &&
+                        effectiveOutputMp4Url === activeJob.r2OutputUrl &&
+                        !r2PreviewFallbackJobIds[activeJob.jobId]
+                      ) {
+                        setR2PreviewFallbackJobIds((prev) => ({ ...prev, [activeJob.jobId]: true }));
+                      }
+                    }}
                     className="w-full max-h-80 rounded-xl bg-black"
                   />
                 </div>
@@ -4418,6 +4759,7 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
           </div>
         )}
       </div>
+      )}
     </div>
   );
 };

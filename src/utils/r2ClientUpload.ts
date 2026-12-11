@@ -393,47 +393,64 @@ export async function uploadVideoDirect(
     activeObjectKey = createData.objectKey;
     const plan = computeMultipartPlan(file.size, createData.partSizeBytes);
     const completedParts: Array<{ PartNumber: number; ETag: string }> = [];
-    let uploadedBytesCompleted = 0;
+    const partLoadedBytes = new Array<number>(plan.totalParts).fill(0);
+    let completedCount = 0;
+    let nextPartIdx = 0;
 
-    for (const part of plan.parts) {
-      const signRes = await fetch('/api/r2/multipart/sign-part', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          objectKey: activeObjectKey,
-          uploadId: activeUploadId,
-          partNumber: part.partNumber
-        })
-      });
-      const signData = (await signRes.json()) as { ok?: boolean; uploadUrl?: string; error?: string };
-      if (!signRes.ok || !signData.ok || !signData.uploadUrl) {
-        throw new Error(signData.error || `Failed to sign part ${part.partNumber}`);
-      }
-
-      const chunkBlob = file.slice(part.startByte, part.endByte);
-      const putResult = await xhrUploadBinary(
-        signData.uploadUrl,
-        'PUT',
-        chunkBlob,
-        {},
-        (loaded) => {
-          const totalLoaded = uploadedBytesCompleted + loaded;
-          const pct = Math.min(99, Math.round((totalLoaded / file.size) * 100));
-          onProgress?.(
-            pct,
-            `Uploading Cloud Part (${part.partNumber}/${plan.totalParts}) · ${pct}% (${formatUploadMbProgress(totalLoaded, file.size)})…`
-          );
-        },
-        R2_STALL_TIMEOUT_MS
+    const emitMultipartProgress = () => {
+      const totalLoaded = partLoadedBytes.reduce((sum, n) => sum + n, 0);
+      const pct = Math.min(99, Math.round((totalLoaded / Math.max(1, file.size)) * 100));
+      onProgress?.(
+        pct,
+        `Uploading to Cloudflare R2 (${Math.min(plan.totalParts, completedCount + 1)}/${plan.totalParts}) · ${pct}% (${formatUploadMbProgress(totalLoaded, file.size)})…`
       );
+    };
 
-      uploadedBytesCompleted += part.sizeBytes;
-      const cleanEtag = (putResult.etag || `"part-${part.partNumber}"`).replace(/^"+|"+$/g, '');
-      completedParts.push({
-        PartNumber: part.partNumber,
-        ETag: `"${cleanEtag}"`
-      });
-    }
+    const concurrency = Math.min(3, plan.totalParts);
+    const workers = Array.from({ length: concurrency }, async () => {
+      while (nextPartIdx < plan.parts.length) {
+        const idx = nextPartIdx++;
+        const part = plan.parts[idx];
+        const signRes = await fetch('/api/r2/multipart/sign-part', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            objectKey: activeObjectKey,
+            uploadId: activeUploadId,
+            partNumber: part.partNumber
+          })
+        });
+        const signData = (await signRes.json()) as { ok?: boolean; uploadUrl?: string; error?: string };
+        if (!signRes.ok || !signData.ok || !signData.uploadUrl) {
+          throw new Error(signData.error || `Failed to sign part ${part.partNumber}`);
+        }
+
+        const chunkBlob = file.slice(part.startByte, part.endByte);
+        const putResult = await xhrUploadBinary(
+          signData.uploadUrl,
+          'PUT',
+          chunkBlob,
+          {},
+          (loaded) => {
+            partLoadedBytes[idx] = Math.min(part.sizeBytes, loaded);
+            emitMultipartProgress();
+          },
+          R2_STALL_TIMEOUT_MS
+        );
+
+        partLoadedBytes[idx] = part.sizeBytes;
+        completedCount += 1;
+        emitMultipartProgress();
+        const cleanEtag = (putResult.etag || `"part-${part.partNumber}"`).replace(/^"+|"+$/g, '');
+        completedParts.push({
+          PartNumber: part.partNumber,
+          ETag: `"${cleanEtag}"`
+        });
+      }
+    });
+    await Promise.all(workers);
+
+    completedParts.sort((a, b) => a.PartNumber - b.PartNumber);
 
     const completeRes = await fetch('/api/r2/multipart/complete', {
       method: 'POST',

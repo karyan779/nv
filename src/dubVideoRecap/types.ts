@@ -57,18 +57,11 @@ export interface DubGeminiModelOption {
 
 export const DEFAULT_DUB_GEMINI_MODELS: DubGeminiModelOption[] = [
   {
-    id: 'gemini-4-hydrogen',
-    provider: 'gemini',
-    label: 'Gemini 4 Hydrogen (Fast & Video)',
-    supportsVideo: true,
-    description: 'Balanced speed and accuracy for Burmese Retell, Translation, and optional Direct Video'
-  },
-  {
     id: 'gemini-3.1-flash-lite',
     provider: 'gemini',
     label: 'Gemini 3.1 Flash Lite (Fast & High Quota)',
     supportsVideo: true,
-    description: 'Ultra-fast, high-quota Gemini model for rapid Burmese translation and recap scripts'
+    description: 'Ultra-fast, high-quota Gemini model for rapid Burmese translation, recap scripts, and Direct Video'
   },
   {
     id: 'gemini-3.8-flash',
@@ -76,6 +69,13 @@ export const DEFAULT_DUB_GEMINI_MODELS: DubGeminiModelOption[] = [
     label: 'Gemini 3.8 Flash (Balanced & Reliable)',
     supportsVideo: true,
     description: 'Reliable high-speed model for transcription-driven Burmese scripts and repairs'
+  },
+  {
+    id: 'gemini-4-hydrogen',
+    provider: 'gemini',
+    label: 'Gemini 4 Hydrogen (Quality & Video)',
+    supportsVideo: true,
+    description: 'Balanced speed and accuracy for Burmese Retell, Translation, and optional Direct Video'
   },
   {
     id: 'gemini-2.5-flash',
@@ -214,6 +214,7 @@ export interface DubVoiceClipRecord {
   shortened?: boolean;
   needsReview?: boolean;
   errorMessage?: string;
+  fallbackReason?: string;
 }
 
 export interface DubVoiceConfig {
@@ -257,6 +258,13 @@ export interface DubTimedTextOverlay {
   bgColor?: string;
 }
 
+export interface DubIntroThumbnailConfig {
+  enabled: boolean;
+  dataUrl?: string;
+  durationSec: number;
+  fitMode?: 'cover' | 'contain';
+}
+
 export interface DubEditSettings {
   aspectRatio: AspectRatioMode;
   fitMode: FramingFitMode;
@@ -297,6 +305,12 @@ export interface DubEditSettings {
   watermarkOpacity: number;
   watermarkConfig?: WatermarkTextConfig;
   brandLogo?: BrandLogoConfig;
+  /** Optional Intro Thumbnail prepended at 0:00 as video cover / intro slide */
+  introThumbnail?: DubIntroThumbnailConfig;
+  /** Voice-First Auto-Cut Recap Mode: removes silent/empty gaps and trims/fits video clips 1:1 to exact Burmese voice duration */
+  autoCutRecap?: boolean;
+  /** Breath pause between consecutive Auto-Cut voice segments in ms (default 180ms) */
+  autoCutGapMs?: number;
 }
 
 export interface DubLongVideoPartCheckpoint {
@@ -385,6 +399,9 @@ export interface DubVideoRecapJobRecord {
   outputSrtPath?: string;
   outputVttPath?: string;
   outputVerified?: boolean;
+  outputDurationMs?: number;
+  r2OutputKey?: string;
+  r2OutputUrl?: string;
   keyStatusSummary?: string;
   errorMessage?: string;
   logs: string[];
@@ -486,5 +503,13 @@ export const DEFAULT_DUB_EDIT_SETTINGS: DubEditSettings = {
     sizePx: 52,
     opacity: 90,
     pos: 'tl'
-  }
+  },
+  introThumbnail: {
+    enabled: false,
+    dataUrl: undefined,
+    durationSec: 1.5,
+    fitMode: 'cover'
+  },
+  autoCutRecap: false,
+  autoCutGapMs: 180
 };

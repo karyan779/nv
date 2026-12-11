@@ -1027,6 +1027,43 @@ export const CanvasVideoEditor: React.FC<CanvasVideoEditorProps> = ({
     };
   }, [showBlurredBackdrop, liveStageLayout]);
 
+  const subtitleFgBounds = React.useMemo(() => {
+    const defaultMaxWidthPct = aspectRatio === '16:9' || aspectRatio === '1:1' ? 92 : 90;
+    if (!showBlurredBackdrop || !liveStageLayout.needsAspectBlurPad) {
+      return {
+        narrow: false,
+        centerPct: 50,
+        minLeftPct: 8,
+        maxLeftPct: 92,
+        maxWidthPct: defaultMaxWidthPct,
+        fontScale: 1
+      };
+    }
+    const visLeft = Math.max(0, liveStageLayout.fgX);
+    const visRight = Math.min(liveStageLayout.outW, liveStageLayout.fgX + liveStageLayout.fgW);
+    const visW = Math.max(80, visRight - visLeft);
+    if (visW >= liveStageLayout.outW * 0.92) {
+      return {
+        narrow: false,
+        centerPct: 50,
+        minLeftPct: 8,
+        maxLeftPct: 92,
+        maxWidthPct: defaultMaxWidthPct,
+        fontScale: 1
+      };
+    }
+    const leftPct = (visLeft / liveStageLayout.outW) * 100;
+    const widthPct = (visW / liveStageLayout.outW) * 100;
+    return {
+      narrow: true,
+      centerPct: Number((leftPct + widthPct / 2).toFixed(2)),
+      minLeftPct: Number((leftPct + widthPct * 0.14).toFixed(2)),
+      maxLeftPct: Number((leftPct + widthPct * 0.86).toFixed(2)),
+      maxWidthPct: Math.max(18, Number((widthPct * 0.90).toFixed(2))),
+      fontScale: Math.max(0.56, Math.min(1, (visW / liveStageLayout.outW) * 1.85))
+    };
+  }, [showBlurredBackdrop, liveStageLayout, aspectRatio]);
+
   const frameZoomScale = Math.max(1, Math.min(1.3, (activeEdit.frameZoom || 100) / 100));
   const slightCropScale = effects.crop ? 1.055 : 1;
   const dynamicZoomScale = effects.zoom
@@ -2059,16 +2096,25 @@ export const CanvasVideoEditor: React.FC<CanvasVideoEditorProps> = ({
               }}
               style={{
                 position: 'absolute',
-                left: `${subtitleConfig.x}%`,
-                top: `${Math.min(subtitleConfig.y, 82)}%`,
+                left: `${
+                  subtitleFgBounds.narrow
+                    ? Math.abs(subtitleConfig.x - 50) < 0.5
+                      ? subtitleFgBounds.centerPct
+                      : Math.max(
+                          subtitleFgBounds.minLeftPct,
+                          Math.min(subtitleFgBounds.maxLeftPct, subtitleConfig.x)
+                        )
+                    : Math.max(8, Math.min(92, subtitleConfig.x))
+                }%`,
+                top: `${Math.max(12, Math.min(82, subtitleConfig.y))}%`,
                 transform: 'translate(-50%, -50%)',
                 width: 'max-content',
-                maxWidth: '96%',
+                maxWidth: `${subtitleFgBounds.maxWidthPct}%`,
                 zIndex: 25,
                 touchAction: 'none',
                 willChange: 'left, top'
               }}
-              className={`flex w-max max-w-[96%] flex-col items-center justify-center text-center select-none cursor-grab active:cursor-grabbing ${
+              className={`box-border flex flex-col items-center justify-center text-center select-none cursor-grab active:cursor-grabbing ${
                 isOverlayEditMode
                   ? 'relative rounded-xl border-2 border-white/85 bg-black/30 px-2 py-0.5 shadow-[0_6px_20px_rgba(0,0,0,0.35)]'
                   : 'hover:rounded-xl hover:border hover:border-white/40 px-0.5 py-0.5'
@@ -2091,8 +2137,19 @@ export const CanvasVideoEditor: React.FC<CanvasVideoEditorProps> = ({
                     subtitleConfig.subtitleLanguage,
                     displayedSubtitleText
                   ).letterSpacing,
-                  fontSize: `${Math.max(7, Math.min(24, Math.round(0.32 * subtitleConfig.fontSize)))}px`,
-                  lineHeight: 1.35,
+                  fontSize: `${Math.max(
+                    7,
+                    Math.round(
+                      Math.max(
+                        8,
+                        Math.min(
+                          aspectRatio === '16:9' ? 20 : 24,
+                          Math.round((aspectRatio === '16:9' ? 0.30 : 0.32) * subtitleConfig.fontSize)
+                        )
+                      ) * subtitleFgBounds.fontScale
+                    )
+                  )}px`,
+                  lineHeight: 1.38,
                   color:
                     activeEdit.captionTextColor ||
                     (subtitleConfig.style === 'box_black' ? '#FDE047' : '#FFFFFF'),
@@ -2107,7 +2164,7 @@ export const CanvasVideoEditor: React.FC<CanvasVideoEditorProps> = ({
                             : `0 2px 4px #000, -${Math.max(1, activeEdit.captionOutlineWidth * 0.55)}px -${Math.max(1, activeEdit.captionOutlineWidth * 0.55)}px 0 #000, ${Math.max(1, activeEdit.captionOutlineWidth * 0.55)}px -${Math.max(1, activeEdit.captionOutlineWidth * 0.55)}px 0 #000, -${Math.max(1, activeEdit.captionOutlineWidth * 0.55)}px ${Math.max(1, activeEdit.captionOutlineWidth * 0.55)}px 0 #000, ${Math.max(1, activeEdit.captionOutlineWidth * 0.55)}px ${Math.max(1, activeEdit.captionOutlineWidth * 0.55)}px 0 #000`
                       })
                 }}
-                className={`font-bold select-none whitespace-nowrap ${
+                className={`box-border font-bold select-none max-w-full whitespace-normal break-words overflow-hidden ${
                   subtitleConfig.style === 'box_black'
                     ? 'rounded-lg px-3 py-1 shadow-md'
                     : 'px-2 py-0.5'

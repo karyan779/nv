@@ -21,6 +21,7 @@ import { fileURLToPath } from 'url';
 import {
   buildOriginalRecapVideoEditFilters,
   buildSubtitleAssText,
+  resolveVideoEditContentRect,
   type OriginalRecapEditSettings,
   type SubtitleTimelineItem
 } from '../originalRecapAutoFlow/promptsAndRules.ts';
@@ -33,9 +34,11 @@ import {
 } from './validation';
 import type {
   DubEditSettings,
+  DubIntroThumbnailConfig,
   DubLongVideoPartCheckpoint,
   DubMediaInspection,
-  DubScriptSegment
+  DubScriptSegment,
+  DubVoiceClipRecord
 } from './types';
 
 const execFileAsync = promisify(execFile);
@@ -329,6 +332,412 @@ function buildPartRelativeEditSettings(
   };
 }
 
+export function resolveVoiceSyncedScript(
+  script: DubScriptSegment[],
+  voiceClips?: DubVoiceClipRecord[]
+): DubScriptSegment[] {
+  if (!Array.isArray(voiceClips) || voiceClips.length === 0) return script;
+  const clipMap = new Map<number, DubVoiceClipRecord>();
+  for (const c of voiceClips) {
+    if ((c.status === 'COMPLETED' || c.status === 'NEEDS_REVIEW') && c.actualDurationMs > 0) {
+      clipMap.set(c.id, c);
+    }
+  }
+  if (clipMap.size === 0) return script;
+  return script.map((seg) => {
+    const clip = clipMap.get(seg.id);
+    if (!clip) return seg;
+    const startMs = Math.max(0, Math.round(clip.alignedStartMs));
+    const endMs = Math.max(startMs + 250, Math.round(clip.alignedEndMs));
+    return {
+      ...seg,
+      startMs,
+      endMs,
+      durationMs: endMs - startMs
+    };
+  });
+}
+
+export interface AutoCutRecapCutSegment {
+  id: number;
+  text: string;
+  audioPath: string;
+  /** Original video slice start/end in ms */
+  sourceStartMs: number;
+  sourceEndMs: number;
+  sourceDurationMs: number;
+  /** Smooth speed factor applied to the source visual clip (0.72..1.45) */
+  videoSpeedFactor: number;
+  /** Spoken Burmese voice duration in ms */
+  voiceDurationMs: number;
+  /** Silence breath gap appended after this cut in ms */
+  gapAfterMs: number;
+  /** Exact cut duration on the compacted output timeline (voiceDurationMs + gapAfterMs) */
+  cutDurationMs: number;
+  /** Exact output timeline window where this spoken line & subtitle appear */
+  outputStartMs: number;
+  outputEndMs: number;
+}
+
+export interface AutoCutRecapPlan {
+  cuts: AutoCutRecapCutSegment[];
+  compactedScript: DubScriptSegment[];
+  totalOutputMs: number;
+  sourceDurationMs: number;
+  gapMs: number;
+}
+
+/**
+ * Pure, deterministic Voice-First Auto-Cut Recap planner.
+ * Eliminates silent/unspoken dead air from the source video by letting each Burmese TTS clip
+ * drive the compacted timeline, trimming or smoothly speed-fitting its matching source scene
+ * so Video, Burmese Voice, and Subtitles stay 100% locked with zero cumulative drift.
+ */
+export function buildAutoCutRecapTimelinePlan(
+  script: DubScriptSegment[],
+  voiceClips: DubVoiceClipRecord[] | undefined,
+  sourceDurationMs: number,
+  gapMs = 180
+): AutoCutRecapPlan {
+  const safeSourceDurMs = Math.max(1000, Math.round(sourceDurationMs || 1000));
+  const safeGapMs = Math.max(60, Math.min(600, Math.round(gapMs || 180)));
+  const clipById = new Map<number, DubVoiceClipRecord>();
+  for (const c of voiceClips || []) {
+    if (
+      (c.status === 'COMPLETED' || c.status === 'NEEDS_REVIEW') &&
+      c.audioPath &&
+      c.actualDurationMs > 60
+    ) {
+      clipById.set(c.id, c);
+    }
+  }
+
+  const ordered = [...(script || [])]
+    .filter((s) => s.text && s.text.trim().length > 0 && clipById.has(s.id))
+    .sort((a, b) => a.startMs - b.startMs || a.id - b.id);
+
+  const cuts: AutoCutRecapCutSegment[] = [];
+  const compactedScript: DubScriptSegment[] = [];
+  let cursorMs = 0;
+
+  for (let i = 0; i < ordered.length; i++) {
+    const seg = ordered[i];
+    const nextSeg = i + 1 < ordered.length ? ordered[i + 1] : null;
+    const clip = clipById.get(seg.id)!;
+
+    const voiceDurationMs = Math.max(120, Math.round(clip.actualDurationMs));
+    const isLast = i === ordered.length - 1;
+    const gapAfterMs = isLast ? 150 : safeGapMs;
+    const cutDurationMs = voiceDurationMs + gapAfterMs;
+
+    const rawStartMs = Math.max(0, Math.min(safeSourceDurMs - 150, Math.round(seg.startMs)));
+    const rawEndMs = Math.max(rawStartMs + 150, Math.min(safeSourceDurMs, Math.round(seg.endMs)));
+    const origDurMs = rawEndMs - rawStartMs;
+
+    let sourceStartMs = rawStartMs;
+    let sourceEndMs = rawEndMs;
+    let videoSpeedFactor = 1.0;
+
+    if (origDurMs >= cutDurationMs) {
+      const ratio = origDurMs / cutDurationMs;
+      if (ratio <= 1.45) {
+        // Show the entire scene smoothly with gentle speed-up (<=1.45x)
+        videoSpeedFactor = Number(ratio.toFixed(4));
+      } else {
+        // Very long source scene: keep crisp 1.35x dynamic pacing and trim cleanly
+        videoSpeedFactor = 1.35;
+        const neededSrcMs = Math.round(cutDurationMs * videoSpeedFactor);
+        sourceEndMs = Math.min(safeSourceDurMs, sourceStartMs + neededSrcMs);
+      }
+    } else {
+      // Source scene is shorter than Burmese voice: borrow natural visual tail before next spoken line first
+      const nextBoundaryMs = nextSeg
+        ? Math.max(rawEndMs, Math.min(safeSourceDurMs, Math.round(nextSeg.startMs)))
+        : safeSourceDurMs;
+      const desiredEndMs = Math.min(nextBoundaryMs, sourceStartMs + cutDurationMs);
+      sourceEndMs = Math.max(rawEndMs, desiredEndMs);
+      let availMs = sourceEndMs - sourceStartMs;
+
+      if (availMs < cutDurationMs && sourceStartMs > 0) {
+        // Borrow small lead-in up to 350ms if helpful without going negative
+        const prevEndBound = cuts.length > 0 ? cuts[cuts.length - 1].sourceEndMs : 0;
+        const leadBorrow = Math.min(350, Math.max(0, sourceStartMs - prevEndBound), cutDurationMs - availMs);
+        sourceStartMs -= leadBorrow;
+        availMs = sourceEndMs - sourceStartMs;
+      }
+
+      if (availMs < cutDurationMs) {
+        // Gentle slow-down (clamped >= 0.72x) so video keeps moving smoothly with zero freeze
+        videoSpeedFactor = Number(Math.max(0.72, availMs / cutDurationMs).toFixed(4));
+        const maxNeededSrcMs = Math.round(cutDurationMs * videoSpeedFactor);
+        sourceEndMs = Math.min(safeSourceDurMs, Math.max(sourceStartMs + 150, sourceStartMs + maxNeededSrcMs));
+      } else {
+        videoSpeedFactor = 1.0;
+      }
+    }
+
+    const sourceDurationMsSlice = Math.max(150, sourceEndMs - sourceStartMs);
+    const outputStartMs = cursorMs;
+    const outputEndMs = outputStartMs + voiceDurationMs;
+    cursorMs += cutDurationMs;
+
+    cuts.push({
+      id: seg.id,
+      text: seg.text.trim(),
+      audioPath: clip.audioPath,
+      sourceStartMs,
+      sourceEndMs,
+      sourceDurationMs: sourceDurationMsSlice,
+      videoSpeedFactor,
+      voiceDurationMs,
+      gapAfterMs,
+      cutDurationMs,
+      outputStartMs,
+      outputEndMs
+    });
+
+    compactedScript.push({
+      ...seg,
+      startMs: outputStartMs,
+      endMs: outputEndMs,
+      durationMs: voiceDurationMs
+    });
+  }
+
+  return {
+    cuts,
+    compactedScript,
+    totalOutputMs: cursorMs,
+    sourceDurationMs: safeSourceDurMs,
+    gapMs: safeGapMs
+  };
+}
+
+/**
+ * Builds compacted Auto-Cut base video (`autocut_source.mp4`) and matching tight Burmese voice
+ * track (`autocut_narration.mp3`) using bounded batches so both 0:44 shorts and 2-hour movies
+ * render fast with low RAM and exact millisecond lock across every cut.
+ */
+async function assembleAutoCutBaseMedia(params: {
+  sourceVideoPath: string;
+  inspection: DubMediaInspection;
+  plan: AutoCutRecapPlan;
+  workDir: string;
+  keepOriginalAudio: boolean;
+  onProgress?: (pct: number, message: string) => void;
+  signal?: AbortSignal;
+}): Promise<{ autoCutVideoPath: string; autoCutAudioPath: string }> {
+  const { sourceVideoPath, inspection, plan, workDir, keepOriginalAudio, onProgress, signal } = params;
+  const cutsDir = path.join(workDir, 'autocut_batches');
+  if (!fs.existsSync(cutsDir)) {
+    fs.mkdirSync(cutsDir, { recursive: true });
+  }
+
+  const outW = Math.max(64, inspection.width - (inspection.width % 2));
+  const outH = Math.max(64, inspection.height - (inspection.height % 2));
+
+  // 1) Build compacted Auto-Cut Burmese Narration Audio (batches of up to 24 clips)
+  const audioBatchSize = 24;
+  const audioBatchPaths: string[] = [];
+  const totalAudioBatches = Math.ceil(plan.cuts.length / audioBatchSize);
+
+  for (let b = 0; b < totalAudioBatches; b++) {
+    if (signal?.aborted) throw new Error('Auto-Cut render was cancelled.');
+    const slice = plan.cuts.slice(b * audioBatchSize, (b + 1) * audioBatchSize);
+    const batchAudioOut = path.join(cutsDir, `audio_batch_${b}.mp3`);
+    const args: string[] = ['-y'];
+    const filterParts: string[] = [];
+    const concatInputs: string[] = [];
+
+    for (let i = 0; i < slice.length; i++) {
+      const cut = slice[i];
+      args.push('-i', cut.audioPath);
+      const cutSec = Number((cut.cutDurationMs / 1000).toFixed(3));
+      const padSec = Number(((cut.gapAfterMs + 300) / 1000).toFixed(3));
+      filterParts.push(
+        `[${i}:a]aresample=44100,aformat=channel_layouts=mono,apad=pad_dur=${padSec},atrim=duration=${cutSec},asetpts=PTS-STARTPTS[ac${i}]`
+      );
+      concatInputs.push(`[ac${i}]`);
+    }
+
+    if (slice.length === 1) {
+      filterParts.push(`${concatInputs[0]}anull[aout]`);
+    } else {
+      filterParts.push(`${concatInputs.join('')}concat=n=${slice.length}:v=0:a=1[aout]`);
+    }
+
+    args.push(
+      '-filter_complex',
+      filterParts.join(';'),
+      '-map',
+      '[aout]',
+      '-ar',
+      '44100',
+      '-ac',
+      '1',
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      '128k',
+      batchAudioOut
+    );
+    await execFileAsync('ffmpeg', args, { timeout: 600_000 });
+    audioBatchPaths.push(batchAudioOut);
+  }
+
+  const autoCutAudioPath = path.join(workDir, 'autocut_narration.mp3');
+  if (audioBatchPaths.length === 1) {
+    fs.renameSync(audioBatchPaths[0], autoCutAudioPath);
+  } else {
+    const audioConcatList = path.join(cutsDir, 'audio_concat.txt');
+    fs.writeFileSync(
+      audioConcatList,
+      audioBatchPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n'),
+      'utf8'
+    );
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        audioConcatList,
+        '-ar',
+        '44100',
+        '-ac',
+        '1',
+        '-c:a',
+        'libmp3lame',
+        '-b:a',
+        '128k',
+        autoCutAudioPath
+      ],
+      { timeout: 600_000 }
+    );
+  }
+
+  onProgress?.(
+    18,
+    `Auto-Cut audio locked (${(plan.totalOutputMs / 1000).toFixed(1)}s from ${(plan.sourceDurationMs / 1000).toFixed(1)}s). Cutting & syncing ${plan.cuts.length} video scenes...`
+  );
+
+  // 2) Build compacted Auto-Cut Source Video (batches of up to 12 cuts for low RAM & fast seek)
+  const videoBatchSize = 12;
+  const videoBatchPaths: string[] = [];
+  const totalVideoBatches = Math.ceil(plan.cuts.length / videoBatchSize);
+  const includeSourceAudio = Boolean(keepOriginalAudio && inspection.hasAudio);
+
+  for (let b = 0; b < totalVideoBatches; b++) {
+    if (signal?.aborted) throw new Error('Auto-Cut render was cancelled.');
+    const slice = plan.cuts.slice(b * videoBatchSize, (b + 1) * videoBatchSize);
+    const batchVideoOut = path.join(cutsDir, `video_batch_${b}.mp4`);
+    const args: string[] = ['-y'];
+    const filterParts: string[] = [];
+    const concatPairs: string[] = [];
+
+    for (let i = 0; i < slice.length; i++) {
+      const cut = slice[i];
+      const srcStartSec = Number((cut.sourceStartMs / 1000).toFixed(3));
+      // Request small +0.35s read margin so speed-up / frame rounding never starves the tail
+      const srcReadSec = Number(((cut.sourceDurationMs + 350) / 1000).toFixed(3));
+      const cutSec = Number((cut.cutDurationMs / 1000).toFixed(3));
+      const spd = Math.max(0.5, Math.min(2.0, cut.videoSpeedFactor)).toFixed(4);
+
+      args.push('-ss', String(srcStartSec), '-t', String(srcReadSec), '-i', sourceVideoPath);
+
+      filterParts.push(
+        `[${i}:v]setpts=(PTS-STARTPTS)/${spd},fps=30,scale=${outW}:${outH}:flags=fast_bilinear,setsar=1,format=yuv420p,tpad=stop_mode=clone:stop_duration=0.6,trim=duration=${cutSec},setpts=PTS-STARTPTS[vc${i}]`
+      );
+      if (includeSourceAudio) {
+        const atempoVal = Math.max(0.5, Math.min(2.0, cut.videoSpeedFactor)).toFixed(4);
+        filterParts.push(
+          `[${i}:a]aresample=44100,aformat=channel_layouts=stereo,atempo=${atempoVal},apad=pad_dur=0.6,atrim=duration=${cutSec},asetpts=PTS-STARTPTS[va${i}]`
+        );
+        concatPairs.push(`[vc${i}][va${i}]`);
+      } else {
+        concatPairs.push(`[vc${i}]`);
+      }
+    }
+
+    if (slice.length === 1) {
+      filterParts.push(`[vc0]null[vout]`);
+      if (includeSourceAudio) {
+        filterParts.push(`[va0]anull[aout]`);
+      }
+    } else if (includeSourceAudio) {
+      filterParts.push(`${concatPairs.join('')}concat=n=${slice.length}:v=1:a=1[vout][aout]`);
+    } else {
+      filterParts.push(`${concatPairs.join('')}concat=n=${slice.length}:v=1:a=0[vout]`);
+    }
+
+    args.push('-filter_complex', filterParts.join(';'), '-map', '[vout]');
+    if (includeSourceAudio) {
+      args.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '128k');
+    } else {
+      args.push('-an');
+    }
+    args.push(
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-crf',
+      '18',
+      '-pix_fmt',
+      'yuv420p',
+      batchVideoOut
+    );
+
+    await execFileAsync('ffmpeg', args, { timeout: 1_200_000 });
+    videoBatchPaths.push(batchVideoOut);
+
+    const pct = 18 + Math.round(((b + 1) / totalVideoBatches) * 28);
+    onProgress?.(
+      pct,
+      `Auto-Cut video batch ${b + 1}/${totalVideoBatches} ready (${plan.cuts.length} cuts)...`
+    );
+  }
+
+  const autoCutVideoPath = path.join(workDir, 'autocut_source.mp4');
+  if (videoBatchPaths.length === 1) {
+    fs.renameSync(videoBatchPaths[0], autoCutVideoPath);
+  } else {
+    const videoConcatList = path.join(cutsDir, 'video_concat.txt');
+    fs.writeFileSync(
+      videoConcatList,
+      videoBatchPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n'),
+      'utf8'
+    );
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        videoConcatList,
+        '-c',
+        'copy',
+        '-movflags',
+        '+faststart',
+        autoCutVideoPath
+      ],
+      { timeout: 600_000 }
+    );
+  }
+
+  try {
+    fs.rmSync(cutsDir, { recursive: true, force: true });
+  } catch {}
+
+  return { autoCutVideoPath, autoCutAudioPath };
+}
+
 function buildPartRelativeSubtitleTimeline(
   script: DubScriptSegment[],
   partStartMs: number,
@@ -584,6 +993,19 @@ async function renderSinglePartMp4(params: {
 
   let assPath: string | null = null;
   if (needsAssOverlay) {
+    const contentRect = resolveVideoEditContentRect(
+      inspection.width,
+      inspection.height,
+      editSettings,
+      filterPlan.outW,
+      filterPlan.outH
+    );
+    const ratioSafeSub = computeRatioSafeSubtitleLayout(
+      contentRect ? contentRect.width : filterPlan.outW,
+      contentRect ? contentRect.height : filterPlan.outH,
+      editSettings.subtitleFontSize,
+      editSettings.subtitlePositionY
+    );
     const assText = buildSubtitleAssText(
       relTimeline,
       filterPlan.outW,
@@ -592,13 +1014,14 @@ async function renderSinglePartMp4(params: {
       {
         subtitlesEnabled: editSettings.burnInSubtitles && relTimeline.length > 0,
         fontStyle: editSettings.subtitleFontStyle,
-        fontSize: editSettings.subtitleFontSize,
-        positionY: editSettings.subtitlePositionY,
+        fontSize: ratioSafeSub.fontSize,
+        positionY: ratioSafeSub.positionY,
         style: editSettings.subtitleStyle,
         boxColor: editSettings.subtitleBoxColor || '#000000',
         textColor: editSettings.subtitleTextColor || '',
         watermarkText: effectiveWmCfg,
         timedTexts: relEditSettings.timedTexts,
+        contentRect,
         measureBoxes: (texts: string[], fontPx: number, maxW: number, fontDesc: string) =>
           measureOriginalRecapCueBoxesWithPango(texts, fontPx, maxW, fontDesc)
       }
@@ -703,6 +1126,7 @@ export interface RenderDubProjectOptions {
   masterNarrationPath: string;
   inspection: DubMediaInspection;
   script: DubScriptSegment[];
+  voiceClips?: DubVoiceClipRecord[];
   editSettings: DubEditSettings;
   existingPartPlan?: DubLongVideoPartCheckpoint[];
   onPartUpdate?: (parts: DubLongVideoPartCheckpoint[], progressPct: number, message: string) => void;
@@ -722,6 +1146,13 @@ export async function renderDubVideoProject(
   outputVttPath: string;
   partPlan: DubLongVideoPartCheckpoint[];
   verified: boolean;
+  outputDurationMs: number;
+  autoCutSummary?: {
+    enabled: boolean;
+    cutCount: number;
+    sourceDurationMs: number;
+    outputDurationMs: number;
+  };
 }> {
   const {
     jobWorkDir,
@@ -729,25 +1160,96 @@ export async function renderDubVideoProject(
     masterNarrationPath,
     inspection,
     script,
+    voiceClips,
     editSettings
   } = options;
+
+  let effectiveSourceVideoPath = sourceVideoPath;
+  let effectiveMasterNarrationPath = masterNarrationPath;
+  let effectiveInspection: DubMediaInspection = inspection;
+  let syncedScript = resolveVoiceSyncedScript(script, voiceClips);
+  let autoCutTempFiles: string[] = [];
+  let autoCutSummary:
+    | {
+        enabled: boolean;
+        cutCount: number;
+        sourceDurationMs: number;
+        outputDurationMs: number;
+      }
+    | undefined;
+
+  // Optional Voice-First Auto-Cut Recap Mode: cut out silent/empty gaps and fit video scenes 1:1 to Burmese voice clips
+  if (editSettings.autoCutRecap && voiceClips && voiceClips.length > 0) {
+    const playableClips = voiceClips.filter(
+      (c) =>
+        (c.status === 'COMPLETED' || c.status === 'NEEDS_REVIEW') &&
+        c.audioPath &&
+        fs.existsSync(c.audioPath) &&
+        c.actualDurationMs > 60
+    );
+    if (playableClips.length > 0) {
+      const autoCutPlan = buildAutoCutRecapTimelinePlan(
+        script,
+        playableClips,
+        inspection.durationMs,
+        editSettings.autoCutGapMs ?? 180
+      );
+      if (autoCutPlan.cuts.length > 0 && autoCutPlan.totalOutputMs >= 300) {
+        const keepOrig =
+          inspection.hasAudio &&
+          !editSettings.muteOriginalAudio &&
+          (editSettings.originalAudioVolume ?? 0) > 0.005;
+        options.onPartUpdate?.(
+          planLongVideoParts(autoCutPlan.totalOutputMs),
+          5,
+          `Auto-Cut Recap Mode: trimming ${(inspection.durationMs / 1000).toFixed(1)}s → ${(autoCutPlan.totalOutputMs / 1000).toFixed(1)}s (${autoCutPlan.cuts.length} voice-locked scenes)...`
+        );
+        const assembled = await assembleAutoCutBaseMedia({
+          sourceVideoPath,
+          inspection,
+          plan: autoCutPlan,
+          workDir: jobWorkDir,
+          keepOriginalAudio: keepOrig,
+          signal: options.signal,
+          onProgress: (pct, msg) => {
+            options.onPartUpdate?.(planLongVideoParts(autoCutPlan.totalOutputMs), Math.min(46, pct), msg);
+          }
+        });
+        effectiveSourceVideoPath = assembled.autoCutVideoPath;
+        effectiveMasterNarrationPath = assembled.autoCutAudioPath;
+        effectiveInspection = {
+          ...inspection,
+          durationMs: autoCutPlan.totalOutputMs,
+          hasAudio: keepOrig
+        };
+        syncedScript = autoCutPlan.compactedScript;
+        autoCutTempFiles = [assembled.autoCutVideoPath, assembled.autoCutAudioPath];
+        autoCutSummary = {
+          enabled: true,
+          cutCount: autoCutPlan.cuts.length,
+          sourceDurationMs: inspection.durationMs,
+          outputDurationMs: autoCutPlan.totalOutputMs
+        };
+      }
+    }
+  }
 
   const partsDir = path.join(jobWorkDir, 'render_parts');
   if (!fs.existsSync(partsDir)) {
     fs.mkdirSync(partsDir, { recursive: true });
   }
 
-  // 1) Always export global-timeline SRT and VTT from final script IDs
+  // 1) Always export global-timeline SRT and VTT locked to exact voice clip timing
   const outputSrtPath = path.join(jobWorkDir, 'output_subtitles.srt');
   const outputVttPath = path.join(jobWorkDir, 'output_subtitles.vtt');
-  fs.writeFileSync(outputSrtPath, generateSrtFromScript(script), 'utf8');
-  fs.writeFileSync(outputVttPath, generateVttFromScript(script), 'utf8');
+  fs.writeFileSync(outputSrtPath, generateSrtFromScript(syncedScript), 'utf8');
+  fs.writeFileSync(outputVttPath, generateVttFromScript(syncedScript), 'utf8');
 
-  // 2) Initialize or reuse persisted part checkpoints
+  // 2) Initialize or reuse persisted part checkpoints (always fresh plan when Auto-Cut changes duration)
   const partPlan: DubLongVideoPartCheckpoint[] =
-    options.existingPartPlan && options.existingPartPlan.length > 0
+    !autoCutSummary && options.existingPartPlan && options.existingPartPlan.length > 0
       ? options.existingPartPlan.map((p) => ({ ...p }))
-      : planLongVideoParts(inspection.durationMs);
+      : planLongVideoParts(effectiveInspection.durationMs);
 
   const totalParts = partPlan.length;
 
@@ -785,10 +1287,10 @@ export async function renderDubVideoProject(
 
     try {
       await renderSinglePartMp4({
-        sourceVideoPath,
-        masterNarrationPath,
-        inspection,
-        script,
+        sourceVideoPath: effectiveSourceVideoPath,
+        masterNarrationPath: effectiveMasterNarrationPath,
+        inspection: effectiveInspection,
+        script: syncedScript,
         editSettings,
         part,
         outputPartPath: partPath,
@@ -894,6 +1396,43 @@ export async function renderDubVideoProject(
     );
   }
 
+  // 3B) Optional Intro Thumbnail prepended at 0:00 (preserves exact voice/subtitle sync on main video)
+  const introThumb = editSettings.introThumbnail;
+  if (introThumb?.enabled && introThumb.dataUrl && introThumb.dataUrl.startsWith('data:image/')) {
+    const preThumbPath = `${finalMp4Path}.pre_thumb.mp4`;
+    fs.renameSync(tmpFinalPath, preThumbPath);
+    try {
+      const targetPlan = buildOriginalRecapVideoEditFilters(
+        effectiveInspection.width,
+        effectiveInspection.height,
+        {
+          aspectRatio: editSettings.aspectRatio,
+          fitMode: editSettings.fitMode,
+          outputHD: editSettings.outputHD
+        }
+      );
+      options.onPartUpdate?.(
+        partPlan,
+        96,
+        `Adding Intro Thumbnail (${Math.max(0.2, Math.min(5, Number(introThumb.durationSec) || 1.5)).toFixed(1)}s) at video start...`
+      );
+      await prependIntroThumbnailToMp4({
+        workDir: partsDir,
+        mainVideoPath: preThumbPath,
+        outputMp4Path: tmpFinalPath,
+        introThumbnail: introThumb,
+        outW: targetPlan.outW,
+        outH: targetPlan.outH
+      });
+    } finally {
+      if (fs.existsSync(preThumbPath)) {
+        try {
+          fs.unlinkSync(preThumbPath);
+        } catch {}
+      }
+    }
+  }
+
   // 4) Final MP4 verification & atomic promotion
   const finalCheck = await verifyRenderedMp4(tmpFinalPath);
   if (!finalCheck.valid) {
@@ -905,22 +1444,239 @@ export async function renderDubVideoProject(
 
   fs.renameSync(tmpFinalPath, finalMp4Path);
 
-  // 5) Safe cleanup of temporary trimmed/concat files after final verification succeeds
+  // 5) Safe cleanup of temporary trimmed/concat/autocut files after final verification succeeds
   try {
     for (const f of fs.readdirSync(partsDir)) {
       if (f.startsWith('trimmed_') || f === 'concat_list.txt' || f.endsWith('.tmp.mp4')) {
         fs.unlinkSync(path.join(partsDir, f));
       }
     }
+    for (const tempFile of autoCutTempFiles) {
+      if (fs.existsSync(tempFile)) {
+        fs.unlinkSync(tempFile);
+      }
+    }
   } catch {}
 
-  options.onPartUpdate?.(partPlan, 100, 'Final MP4 verified and ready for download & share.');
+  const finalOutputDurationMs =
+    finalCheck.durationMs && finalCheck.durationMs > 0
+      ? Math.round(finalCheck.durationMs)
+      : effectiveInspection.durationMs;
+
+  options.onPartUpdate?.(
+    partPlan,
+    100,
+    autoCutSummary
+      ? `Auto-Cut Recap verified (${(autoCutSummary.sourceDurationMs / 1000).toFixed(1)}s → ${(finalOutputDurationMs / 1000).toFixed(1)}s, ${autoCutSummary.cutCount} cuts) and ready for download & share.`
+      : 'Final MP4 verified and ready for download & share.'
+  );
 
   return {
     outputMp4Path: finalMp4Path,
     outputSrtPath,
     outputVttPath,
     partPlan,
-    verified: true
+    verified: true,
+    outputDurationMs: finalOutputDurationMs,
+    autoCutSummary
   };
 }
+
+export interface RatioSafeSubtitleLayout {
+  ratioBucket: 'landscape' | 'portrait' | 'square';
+  fontSize: number;
+  positionY: number;
+  maxWidthPct: number;
+}
+
+/**
+ * Calibrates subtitle size and vertical position per output aspect ratio (16:9, 9:16, 1:1, 4:5, original)
+ * so subtitles cleanly span the safe frame width (90%–92%) without ever overflowing left, right, or bottom borders.
+ */
+export function computeRatioSafeSubtitleLayout(
+  outW: number,
+  outH: number,
+  requestedFontSize = 40,
+  requestedPosY = 82
+): RatioSafeSubtitleLayout {
+  const safeW = Math.max(320, Math.round(outW || 1280));
+  const safeH = Math.max(320, Math.round(outH || 720));
+  const aspect = safeW / safeH;
+
+  const baseSize = Math.max(16, Math.min(64, Math.round(Number(requestedFontSize) || 40)));
+  const basePosY = Math.max(15, Math.min(88, Math.round(Number(requestedPosY) || 82)));
+
+  if (aspect >= 1.25) {
+    // 16:9 Landscape: slightly compact cap so 2-line Burmese text stays inside shorter height & fills 92% width cleanly
+    return {
+      ratioBucket: 'landscape',
+      fontSize: Math.max(20, Math.min(48, Math.round(baseSize * 0.94))),
+      positionY: Math.max(16, Math.min(82, basePosY)),
+      maxWidthPct: 92
+    };
+  }
+  if (aspect <= 0.85) {
+    // 9:16 or 4:5 Portrait: generous vertical space, safe 90% width
+    return {
+      ratioBucket: 'portrait',
+      fontSize: Math.max(18, Math.min(54, baseSize)),
+      positionY: Math.max(15, Math.min(82, basePosY)),
+      maxWidthPct: 90
+    };
+  }
+  // 1:1 Square
+  return {
+    ratioBucket: 'square',
+    fontSize: Math.max(18, Math.min(50, Math.round(baseSize * 0.96))),
+    positionY: Math.max(15, Math.min(82, basePosY)),
+    maxWidthPct: 92
+  };
+}
+
+export interface PrependIntroThumbnailOptions {
+  workDir: string;
+  mainVideoPath: string;
+  outputMp4Path: string;
+  introThumbnail: DubIntroThumbnailConfig;
+  outW: number;
+  outH: number;
+}
+
+/**
+ * Prepends a user-selected Thumbnail image at `0:00` of a rendered MP4 using FFmpeg concat,
+ * guaranteeing Frame 0 is the exact cover thumbnail and main video voice/subtitle sync stays 100% intact.
+ */
+export async function prependIntroThumbnailToMp4(
+  options: PrependIntroThumbnailOptions
+): Promise<{ outputMp4Path: string; durationSec: number }> {
+  const { workDir, mainVideoPath, outputMp4Path, introThumbnail, outW, outH } = options;
+  const dataUrl = String(introThumbnail.dataUrl || '').trim();
+  const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,(.+)$/i);
+  if (!match) {
+    throw new Error('Invalid intro thumbnail image format (expected PNG, JPEG, or WebP).');
+  }
+
+  const ext = match[1].toLowerCase() === 'jpeg' ? 'jpg' : match[1].toLowerCase();
+  const imgBuf = Buffer.from(match[2], 'base64');
+  if (!imgBuf || imgBuf.length < 32) {
+    throw new Error('Intro thumbnail image data is empty.');
+  }
+
+  if (!fs.existsSync(workDir)) {
+    fs.mkdirSync(workDir, { recursive: true });
+  }
+
+  const thumbPath = path.join(workDir, `intro_thumb_${Date.now()}.${ext}`);
+  fs.writeFileSync(thumbPath, imgBuf);
+
+  const safeW = Math.max(320, Math.round((outW || 1280) / 2) * 2);
+  const safeH = Math.max(320, Math.round((outH || 720) / 2) * 2);
+  const durationSec = Math.max(0.2, Math.min(5.0, Number(introThumbnail.durationSec) || 1.5));
+  const fitMode = introThumbnail.fitMode === 'contain' ? 'contain' : 'cover';
+
+  // Detect whether mainVideoPath contains an audio stream so concat never fails on silent test videos
+  let mainHasAudio = true;
+  let mainDurationSec = 1;
+  try {
+    const { stdout } = await execFileAsync('ffprobe', [
+      '-v',
+      'error',
+      '-print_format',
+      'json',
+      '-show_streams',
+      '-show_format',
+      mainVideoPath
+    ]);
+    const parsed = JSON.parse(stdout || '{}');
+    const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+    mainHasAudio = streams.some((s: any) => s.codec_type === 'audio');
+    const parsedDur = Number(parsed.format?.duration);
+    if (Number.isFinite(parsedDur) && parsedDur > 0) {
+      mainDurationSec = parsedDur;
+    }
+  } catch {
+    mainHasAudio = true;
+  }
+
+  let introVideoFilter: string;
+  if (fitMode === 'contain') {
+    const bgW = Math.max(160, Math.floor(safeW / 4 / 2) * 2);
+    const bgH = Math.max(160, Math.floor(safeH / 4 / 2) * 2);
+    introVideoFilter =
+      `[0:v]split=2[tbg_in][tfg_in];` +
+      `[tbg_in]scale=${bgW}:${bgH}:force_original_aspect_ratio=increase,crop=${bgW}:${bgH},boxblur=6:2,scale=${safeW}:${safeH}[tbg];` +
+      `[tfg_in]scale=${safeW}:${safeH}:force_original_aspect_ratio=decrease[tfg];` +
+      `[tbg][tfg]overlay=(W-w)/2:(H-h)/2,fps=30,setsar=1,format=yuv420p[intro_v]`;
+  } else {
+    introVideoFilter = `[0:v]scale=${safeW}:${safeH}:force_original_aspect_ratio=increase,crop=${safeW}:${safeH},fps=30,setsar=1,format=yuv420p[intro_v]`;
+  }
+
+  const mainVideoFilter = `[2:v]scale=${safeW}:${safeH}:force_original_aspect_ratio=decrease,pad=${safeW}:${safeH}:(ow-iw)/2:(oh-ih)/2,fps=30,setsar=1,format=yuv420p[main_v]`;
+  const introAudioFilter = `[1:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo[intro_a]`;
+  const mainAudioFilter = mainHasAudio
+    ? `[2:a]aresample=44100,aformat=sample_rates=44100:channel_layouts=stereo[main_a]`
+    : `anullsrc=channel_layout=stereo:sample_rate=44100,atrim=duration=${mainDurationSec.toFixed(3)}[main_a]`;
+
+  const filterComplex = [
+    introVideoFilter,
+    mainVideoFilter,
+    introAudioFilter,
+    mainAudioFilter,
+    `[intro_v][intro_a][main_v][main_a]concat=n=2:v=1:a=1[vout][aout]`
+  ].join(';');
+
+  try {
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-loop',
+        '1',
+        '-framerate',
+        '30',
+        '-t',
+        durationSec.toFixed(3),
+        '-i',
+        thumbPath,
+        '-f',
+        'lavfi',
+        '-t',
+        durationSec.toFixed(3),
+        '-i',
+        'anullsrc=channel_layout=stereo:sample_rate=44100',
+        '-i',
+        mainVideoPath,
+        '-filter_complex',
+        filterComplex,
+        '-map',
+        '[vout]',
+        '-map',
+        '[aout]',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '22',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        '-movflags',
+        '+faststart',
+        outputMp4Path
+      ],
+      { timeout: 600_000 }
+    );
+    return { outputMp4Path, durationSec };
+  } finally {
+    if (fs.existsSync(thumbPath)) {
+      try {
+        fs.unlinkSync(thumbPath);
+      } catch {}
+    }
+  }
+}
+

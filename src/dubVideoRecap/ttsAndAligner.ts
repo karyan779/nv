@@ -43,9 +43,39 @@ export interface TtsSynthesizeRequest {
   allowAdminPool?: boolean;
 }
 
+export interface TtsSynthesizeResult {
+  audioPath: string;
+  durationMs: number;
+  actualEngine?: 'gemini_pro' | 'edge_neural';
+  fallbackReason?: string;
+}
+
 export interface TtsProvider {
   readonly engineId: string;
-  synthesize(req: TtsSynthesizeRequest): Promise<{ audioPath: string; durationMs: number }>;
+  synthesize(req: TtsSynthesizeRequest): Promise<TtsSynthesizeResult>;
+}
+
+/**
+ * Pure cache eligibility guard: when the user selected a Paid/Pro AI voice (`tier === 'pro'`),
+ * NEVER reuse a previously cached clip that had silently fallen back to Edge Neural or legacy
+ * `'unified_dub_tts'` engine — only reuse when `prevClip.engine === 'gemini_pro'`.
+ */
+export function shouldReuseCachedVoiceClip(params: {
+  prevClip?: DubVoiceClipRecord;
+  fingerprint: string;
+  requestedVoiceTier: 'free' | 'pro';
+  isExplicitlyRequested: boolean;
+  audioFileExists: boolean;
+}): boolean {
+  const { prevClip, fingerprint, requestedVoiceTier, isExplicitlyRequested, audioFileExists } = params;
+  if (isExplicitlyRequested || !prevClip) return false;
+  if (prevClip.cacheFingerprint !== fingerprint) return false;
+  if (prevClip.status !== 'COMPLETED' && prevClip.status !== 'NEEDS_REVIEW') return false;
+  if (!prevClip.audioPath || !audioFileExists) return false;
+  if (requestedVoiceTier === 'pro' && prevClip.engine !== 'gemini_pro') {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -199,45 +229,66 @@ export function createUnifiedDubTtsProvider(deps: {
       }
 
       // 1. Paid/Pro Gemini Studio AI Voice (Kore, Aoede, Charon, Leda, Fenrir, Puck, Orus, Zephyr)
-      if (meta.tier === 'pro' && typeof deps.synthesizeGeminiProVoiceWav === 'function') {
-        try {
-          const wavBuf = await deps.synthesizeGeminiProVoiceWav({
-            text: req.text,
-            geminiVoiceName: meta.geminiVoice,
-            userApiKey: req.geminiApiKey,
-            userApiKeys: req.geminiApiKeys,
-            allowAdminPool: req.allowAdminPool === true
-          });
-          if (wavBuf && wavBuf.byteLength > 256) {
-            const tmpWav = `${req.outputPath}.pro.wav`;
-            const tmpMp3 = `${req.outputPath}.tmp.mp3`;
-            fs.writeFileSync(tmpWav, wavBuf);
-            try {
-              const filters: string[] = [];
-              const speedFromRate = Math.max(0.75, Math.min(1.35, 1 + (req.ratePct || 0) / 100));
-              if (Math.abs(speedFromRate - 1.0) > 0.02) {
-                filters.push(buildAtempoFilterChain(speedFromRate));
-              }
-              const args = ['-y', '-i', tmpWav];
-              if (filters.length > 0) {
-                args.push('-af', filters.join(','));
-              }
-              args.push('-ar', '24000', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '96k', tmpMp3);
-              await execFileAsync('ffmpeg', args, { timeout: 60_000 });
-              fs.renameSync(tmpMp3, req.outputPath);
-              const durationMs = await probeAudioDurationMs(req.outputPath);
-              if (durationMs > 0) {
-                return { audioPath: req.outputPath, durationMs };
-              }
-            } finally {
+      let proFallbackReason: string | undefined;
+      if (meta.tier === 'pro') {
+        const hasAnyGeminiKey = Boolean(
+          (req.geminiApiKey && req.geminiApiKey.trim().length > 0) ||
+            (Array.isArray(req.geminiApiKeys) && req.geminiApiKeys.some((k) => k && k.trim().length > 0)) ||
+            req.allowAdminPool === true
+        );
+        if (typeof deps.synthesizeGeminiProVoiceWav !== 'function') {
+          proFallbackReason = 'Gemini Pro TTS provider is not connected on this server.';
+        } else if (!hasAnyGeminiKey) {
+          proFallbackReason = 'No Gemini API key configured — add a Gemini API key in Settings to use Pro AI voices.';
+        } else {
+          try {
+            const wavBuf = await deps.synthesizeGeminiProVoiceWav({
+              text: req.text,
+              geminiVoiceName: meta.geminiVoice,
+              userApiKey: req.geminiApiKey,
+              userApiKeys: req.geminiApiKeys,
+              allowAdminPool: req.allowAdminPool === true
+            });
+            if (wavBuf && wavBuf.byteLength > 256) {
+              const tmpWav = `${req.outputPath}.pro.wav`;
+              const tmpMp3 = `${req.outputPath}.tmp.mp3`;
+              fs.writeFileSync(tmpWav, wavBuf);
               try {
-                if (fs.existsSync(tmpWav)) fs.unlinkSync(tmpWav);
-                if (fs.existsSync(tmpMp3)) fs.unlinkSync(tmpMp3);
-              } catch {}
+                const filters: string[] = [];
+                const speedFromRate = Math.max(0.75, Math.min(1.35, 1 + (req.ratePct || 0) / 100));
+                if (Math.abs(speedFromRate - 1.0) > 0.02) {
+                  filters.push(buildAtempoFilterChain(speedFromRate));
+                }
+                const args = ['-y', '-i', tmpWav];
+                if (filters.length > 0) {
+                  args.push('-af', filters.join(','));
+                }
+                args.push('-ar', '24000', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '96k', tmpMp3);
+                await execFileAsync('ffmpeg', args, { timeout: 60_000 });
+                fs.renameSync(tmpMp3, req.outputPath);
+                const durationMs = await probeAudioDurationMs(req.outputPath);
+                if (durationMs > 0) {
+                  return {
+                    audioPath: req.outputPath,
+                    durationMs,
+                    actualEngine: 'gemini_pro'
+                  };
+                }
+                proFallbackReason = 'Gemini Pro TTS audio post-processing returned zero duration.';
+              } finally {
+                try {
+                  if (fs.existsSync(tmpWav)) fs.unlinkSync(tmpWav);
+                  if (fs.existsSync(tmpMp3)) fs.unlinkSync(tmpMp3);
+                } catch {}
+              }
+            } else {
+              proFallbackReason = `Gemini Pro TTS (${meta.geminiVoice}) unavailable or quota reached — fell back to Edge Neural.`;
             }
+          } catch (proErr) {
+            const msg = proErr instanceof Error ? proErr.message : String(proErr);
+            proFallbackReason = `Gemini Pro TTS (${meta.geminiVoice}) error: ${msg.slice(0, 120)}`;
+            console.warn(`[Dub Unified TTS] ${proFallbackReason}`);
           }
-        } catch {
-          // Gracefully fall back to Edge Neural below so long-video dubbing never stalls
         }
       }
 
@@ -311,7 +362,12 @@ export function createUnifiedDubTtsProvider(deps: {
       if (durationMs <= 0) {
         throw new Error('Synthesized TTS clip has invalid or zero duration.');
       }
-      return { audioPath: req.outputPath, durationMs };
+      return {
+        audioPath: req.outputPath,
+        durationMs,
+        actualEngine: 'edge_neural',
+        ...(proFallbackReason ? { fallbackReason: proFallbackReason } : {})
+      };
     }
   };
 }
@@ -354,6 +410,7 @@ export interface AlignVoicePipelineOptions {
   geminiApiKeys?: string[];
   allowAdminPool?: boolean;
   shortenLineFn?: (segment: DubScriptSegment, targetSec: number) => Promise<string | null>;
+  preserveNaturalPace?: boolean;
   onSegmentUpdated?: (clip: DubVoiceClipRecord, completedCount: number, totalCount: number) => void;
   onScriptShortened?: (segmentId: number, shortenedText: string) => void;
   signal?: AbortSignal;
@@ -413,13 +470,14 @@ export async function generateAndAlignVoiceTimeline(
     });
 
     const prevClip = existingMap.get(seg.id);
-    const shouldReuseCache =
-      (!onlySet || !onlySet.has(seg.id)) &&
-      prevClip &&
-      prevClip.cacheFingerprint === fingerprint &&
-      (prevClip.status === 'COMPLETED' || prevClip.status === 'NEEDS_REVIEW') &&
-      prevClip.audioPath &&
-      fs.existsSync(prevClip.audioPath);
+    const requestedVoiceMeta = resolveDubVoiceOption(options.voiceConfig.voiceId);
+    const shouldReuseCache = shouldReuseCachedVoiceClip({
+      prevClip,
+      fingerprint,
+      requestedVoiceTier: requestedVoiceMeta.tier,
+      isExplicitlyRequested: Boolean(onlySet && onlySet.has(seg.id)),
+      audioFileExists: Boolean(prevClip?.audioPath && fs.existsSync(prevClip.audioPath))
+    });
 
     if (shouldReuseCache && prevClip) {
       updatedClips.push(prevClip);
@@ -456,7 +514,6 @@ export async function generateAndAlignVoiceTimeline(
 
     let finalClip: DubVoiceClipRecord | null = null;
     let lastErr = '';
-    const requestedVoiceMeta = resolveDubVoiceOption(options.voiceConfig.voiceId);
     const rawFallbackVoiceId = requestedVoiceMeta.genderLabel === 'Male' ? 'male' : 'female';
 
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -485,8 +542,10 @@ export async function generateAndAlignVoiceTimeline(
         let needsReview = false;
 
         // 2) Check fit against targetDurationMs / non-overlap window
+        // In Auto-Cut Recap Mode (preserveNaturalPace=true), the video trims/adapts to the voice,
+        // so we preserve natural Burmese speech speed without squeezing or shortening lines.
         const fitLimitMs = Math.max(targetDurationMs, maxWindowBeforeNextMs);
-        if (finalDurationMs > fitLimitMs) {
+        if (!options.preserveNaturalPace && finalDurationMs > fitLimitMs) {
           const neededSpeed = finalDurationMs / Math.max(250, fitLimitMs);
           if (neededSpeed <= maxSafeSpeed) {
             // Safe speed adjustment fits cleanly
@@ -564,7 +623,7 @@ export async function generateAndAlignVoiceTimeline(
           targetDurationMs,
           actualDurationMs: finalDurationMs,
           audioPath: alignedClipPath,
-          engine: options.ttsProvider.engineId,
+          engine: synth.actualEngine || options.ttsProvider.engineId,
           voiceId: voiceIdForAttempt,
           cacheFingerprint: fingerprint,
           status: needsReview ? 'NEEDS_REVIEW' : 'COMPLETED',
@@ -576,7 +635,8 @@ export async function generateAndAlignVoiceTimeline(
           needsReview,
           errorMessage: needsReview
             ? `Clip (${(finalDurationMs / 1000).toFixed(2)}s) exceeds target slot (${(targetDurationMs / 1000).toFixed(2)}s) even at ${maxSafeSpeed}x safe speed. Speech preserved — please shorten text or adjust timing.`
-            : undefined
+            : undefined,
+          fallbackReason: synth.fallbackReason
         };
         break;
       } catch (err) {
@@ -610,6 +670,11 @@ export async function generateAndAlignVoiceTimeline(
 
     updatedClips.push(finalClip);
     options.onSegmentUpdated?.(finalClip, updatedClips.length, orderedScript.length);
+
+    // Light pacing between consecutive Pro AI TTS requests prevents instant RPM 429 spikes on single keys
+    if (finalClip.engine === 'gemini_pro' && i + 1 < orderedScript.length) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
   }
 
   // Assemble aligned master narration track in global timestamp order
@@ -660,14 +725,18 @@ export async function assembleAlignedMasterNarration(
   const batchSize = 36;
   const batchOutputs: string[] = [];
 
-  // Prevent unintended overlap by slightly nudging startMs forward only if an un-allowed overlap occurs
+  // Prevent unintended overlap by slightly nudging startMs forward only if an un-allowed overlap occurs,
+  // and write back the exact placed timestamps onto each clip so burned-in subtitles match voice 1:1.
   let prevEndMs = 0;
   const placed = sorted.map((clip) => {
     let startMs = Math.max(0, clip.alignedStartMs);
     if (!allowOverlap && startMs < prevEndMs) {
       startMs = prevEndMs + 25;
     }
-    prevEndMs = Math.max(prevEndMs, startMs + clip.actualDurationMs);
+    const endMs = startMs + clip.actualDurationMs;
+    clip.alignedStartMs = startMs;
+    clip.alignedEndMs = endMs;
+    prevEndMs = Math.max(prevEndMs, endMs);
     return { ...clip, effectiveStartMs: startMs };
   });
 
