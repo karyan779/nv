@@ -12,6 +12,7 @@ import {
   DUB_PROMPT_VERSIONS,
   DEFAULT_DUB_EDIT_SETTINGS,
   DEFAULT_DUB_VOICE_CONFIG,
+  sanitizeDubEditSettingsForTier,
   type DubTranscriptSegment,
   type DubVideoRecapJobRecord
 } from './types';
@@ -1398,9 +1399,68 @@ test('Padded 9:16 -> 16:9 / 1:1 / 4:5 subtitles stay strictly inside foreground 
   }
 });
 
+test('sanitizeDubEditSettingsForTier strips Paid-only edits for Free tier and preserves Paid tier edits', () => {
+  const paidSettings = {
+    ...DEFAULT_DUB_EDIT_SETTINGS,
+    outputHD: true,
+    zoom: true,
+    mirror: true,
+    crop: true,
+    grain: true,
+    colorShift: true,
+    subtitleFontStyle: 'Pyidaungsu' as const,
+    watermarkEnabled: true,
+    watermarkText: '@PaidChannel',
+    watermarkConfig: {
+      enabled: true,
+      text: '@PaidChannel',
+      sizePx: 22,
+      opacity: 90,
+      pos: 'tr' as const,
+      moving: true
+    },
+    brandLogo: {
+      enabled: true,
+      dataUrl: 'data:image/png;base64,AAA',
+      sizePx: 64,
+      opacity: 95,
+      pos: 'tl' as const
+    },
+    introThumbnail: {
+      enabled: true,
+      dataUrl: 'data:image/jpeg;base64,BBB',
+      durationSec: 2,
+      fitMode: 'cover' as const
+    },
+    timedBlurs: [{ id: 'tb1', startMs: 0, endMs: 5000, xPct: 10, yPct: 10, widthPct: 20, heightPct: 10, blurStrength: 24 }],
+    timedTexts: [{ id: 'tt1', startMs: 0, endMs: 5000, text: 'Hi', xPct: 50, yPct: 20, fontSize: 28, color: '#FFFFFF', bgColor: '#000000' }]
+  };
 
+  const freeSanitized = sanitizeDubEditSettingsForTier(paidSettings, true);
+  assert.equal(freeSanitized.outputHD, false);
+  assert.equal(freeSanitized.zoom, false);
+  assert.equal(freeSanitized.mirror, true);
+  assert.equal(freeSanitized.crop, true);
+  assert.equal(freeSanitized.grain, true);
+  assert.equal(freeSanitized.colorShift, true);
+  assert.equal(freeSanitized.subtitleFontStyle, 'Yati_Round');
+  assert.equal(freeSanitized.watermarkEnabled, false);
+  assert.equal(freeSanitized.watermarkText, '');
+  assert.equal(freeSanitized.watermarkConfig?.enabled, false);
+  assert.equal(freeSanitized.brandLogo?.enabled, false);
+  assert.equal(freeSanitized.brandLogo?.dataUrl, undefined);
+  assert.equal(freeSanitized.introThumbnail?.enabled, false);
+  assert.equal(freeSanitized.introThumbnail?.dataUrl, undefined);
+  assert.deepEqual(freeSanitized.timedBlurs, []);
+  assert.deepEqual(freeSanitized.timedTexts, []);
 
-
-
-
-
+  const paidPreserved = sanitizeDubEditSettingsForTier(paidSettings, false);
+  assert.equal(paidPreserved.outputHD, true);
+  assert.equal(paidPreserved.zoom, true);
+  assert.equal(paidPreserved.subtitleFontStyle, 'Pyidaungsu');
+  assert.equal(paidPreserved.watermarkConfig?.enabled, true);
+  assert.equal(paidPreserved.brandLogo?.enabled, true);
+  assert.equal(paidPreserved.introThumbnail?.enabled, true);
+  assert.equal(paidPreserved.timedBlurs?.length, 1);
+  assert.equal(paidPreserved.timedTexts?.length, 1);
+});

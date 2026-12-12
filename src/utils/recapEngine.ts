@@ -45,7 +45,25 @@ export type BurmeseFontStyle =
   | 'Z06-Walone';
 
 export const FREE_DAILY_VIDEO_LIMIT = 5; // 5 free videos per day
-export const FREE_MAX_DURATION_SEC = 160; // 2:40 minutes (160s) max per free video
+export const FREE_MAX_DURATION_SEC = 150; // 2:30 minutes (150s) max per free video
+
+export function formatVoiceLineProgressLabel(
+  doneLines: number,
+  totalLines: number,
+  uiLang: 'my' | 'en' = 'my'
+): string {
+  const safeTotal = Math.max(0, Math.round(totalLines || 0));
+  const safeDone = Math.max(
+    0,
+    Math.min(safeTotal > 0 ? safeTotal : Number.MAX_SAFE_INTEGER, Math.round(doneLines || 0))
+  );
+  if (safeTotal > 0) {
+    return uiLang === 'en'
+      ? `Generating voiceover (${safeDone}/${safeTotal} lines)...`
+      : `အသံသွင်းနေပါသည် (${safeDone}/${safeTotal} ကြောင်း)...`;
+  }
+  return uiLang === 'en' ? 'Generating voiceover...' : 'အသံသွင်းနေပါသည်...';
+}
 
 export interface BlurRegion {
   id: string;
@@ -948,7 +966,7 @@ export const VOICE_OPTIONS: VoiceOptionMeta[] = [
   }
 ];
 
-export function isVoiceAllowedInMode(voiceId: VoiceGender, isFreeTier: boolean): boolean {
+export function isVoiceAllowedInMode(voiceId: VoiceGender | string, isFreeTier: boolean): boolean {
   if (!isFreeTier) return true; // Credit Mode unlocks all voices
   const meta = VOICE_OPTIONS.find((v) => v.id === voiceId);
   return meta?.tier === 'free'; // Free Mode unlocks all Free No-API-Key Edge Neural voices
@@ -1321,6 +1339,24 @@ export function getMaxGeminiApiKeysForTier(tier: UserPlanTier, isAdmin = false):
   if (isAdmin || tier === 'pro-max') return 10;
   if (tier === 'pro') return 5;
   return 2;
+}
+
+export function isDurationAllowedForTier(
+  durationSec: number,
+  tier: UserPlanTier,
+  isAdmin = false,
+  opts?: { isDubVideo?: boolean }
+): boolean {
+  if (isAdmin) return true;
+  const d = Number(durationSec || 0);
+  if (!Number.isFinite(d) || d <= 0) return true;
+  if (tier === 'free') {
+    return d <= FREE_MAX_DURATION_SEC + 2;
+  }
+  if (opts?.isDubVideo && tier === 'pro') {
+    return d <= PRO_DUB_VIDEO_MAX_MINUTES * 60 + 2;
+  }
+  return true;
 }
 
 export function getTierDisplayLabel(tier: UserPlanTier, uiLang: 'my' | 'en' = 'my'): string {
@@ -4504,6 +4540,9 @@ export function sanitizeRecapProgressMessage(rawMsg: string): string {
   if (lower.includes('writing') && lower.includes('script') && lower.includes('ai')) {
     return 'Writing script & subtitles...';
   }
+  if (trimmed.includes('အသံသွင်းနေပါသည်') || trimmed.includes('အသံသွင်းနေသည်')) {
+    return trimmed;
+  }
   if (lower.includes('synthesizing') && lower.includes('voiceover')) {
     return 'Generating voiceover...';
   }
@@ -7084,5 +7123,148 @@ export function shouldGrantPreviewSandboxCredits(opts: {
   }
 
   return false;
+}
+
+/**
+ * On Dub Video Recap page reload, only auto-restore a job that is actively RUNNING.
+ * Completed, failed, cancelled, or idle older jobs stay hidden so reload always starts clean.
+ */
+export function pickDubActiveJobOnReload<T extends { status?: string }>(
+  jobs: readonly T[] | null | undefined
+): T | null {
+  if (!Array.isArray(jobs) || jobs.length === 0) return null;
+  return jobs.find((j) => String(j?.status || '').toUpperCase() === 'RUNNING') || null;
+}
+
+/**
+ * Enforces Free Mode locks on Copyright Effects inside the unified Pro Mod Studio.
+ */
+export function sanitizeRecapEffectsForTier(
+  effects: AntiCopyrightEffects,
+  isFreeTier: boolean
+): AntiCopyrightEffects {
+  if (!isFreeTier) return effects;
+  return {
+    ...effects,
+    outputHD: false,
+    zoom: false,
+    mirror: false,
+    colorShift: false,
+    crop: false,
+    grain: false,
+    pitchShift: false,
+    colorShiftPreset: resolveAllowedColorShiftPresetId(effects.colorShiftPreset, false)
+  };
+}
+
+/**
+ * Enforces Free Mode locks on framing/edit controls inside the unified Pro Mod Studio.
+ */
+export function sanitizeDeepRecapEditConfigForTier(
+  config: DeepRecapEditConfig,
+  isFreeTier: boolean
+): DeepRecapEditConfig {
+  if (!isFreeTier) return config;
+  return {
+    ...config,
+    fitMode: 'pad',
+    focus: 'center',
+    padSize: 1.0,
+    padX: 0,
+    padY: 0,
+    frameZoom: 100,
+    coverSubtitleBand: {
+      ...config.coverSubtitleBand,
+      enabled: false
+    },
+    watermarkText: {
+      ...config.watermarkText,
+      enabled: false
+    },
+    brandLogo: {
+      ...config.brandLogo,
+      enabled: false
+    },
+    timedBlurs: [],
+    timedTexts: [],
+    captionTextColor: '',
+    captionOutlineWidth: 3
+  };
+}
+
+/**
+ * Identifies automated Playwright/test/synthetic accounts so they never persist or spam Telegram Admin notifications.
+ */
+export function isSyntheticTestAccount(
+  userId?: string | null,
+  email?: string | null,
+  name?: string | null
+): boolean {
+  const uid = String(userId || '').trim().toLowerCase();
+  const em = String(email || '').trim().toLowerCase();
+  const nm = String(name || '').trim().toLowerCase();
+
+  const syntheticPrefixes = ['pw_', 'pw_sub_', 'freetest_', 'playwright', 'verify_', 'synthetic_'];
+  const syntheticDomains = [
+    '@ttakb.site',
+    '@example.com',
+    '@example.org',
+    '@example.net',
+    '@test.local',
+    '@localhost'
+  ];
+
+  if (uid.startsWith('test-user-')) return true;
+  if (syntheticDomains.some((dom) => em.endsWith(dom))) return true;
+  if (syntheticPrefixes.some((pfx) => em.startsWith(pfx) || nm.startsWith(pfx))) return true;
+  return false;
+}
+
+/**
+ * Formats user email / Gmail / Telegram contact clearly for Telegram Bot admin notifications.
+ */
+export function formatTelegramUserContactLine(opts: {
+  email?: string | null;
+  provider?: string | null;
+  telegramChatId?: string | null;
+}): string {
+  const cleanEmail = String(opts.email || '').trim();
+  const isTgPseudo =
+    opts.provider === 'telegram' || cleanEmail.toLowerCase().endsWith('@telegram.ttak');
+  if (isTgPseudo) {
+    const tgId =
+      String(opts.telegramChatId || '').trim() ||
+      cleanEmail.replace(/^tg_/i, '').replace(/@telegram\.ttak$/i, '');
+    return `📱 Telegram Chat ID: ${tgId || cleanEmail || 'Unknown'} (Gmail မရှိပါ)`;
+  }
+  if (opts.provider === 'google') {
+    return `📧 Google Gmail: ${cleanEmail || 'Unknown'}`;
+  }
+  return `📧 Gmail / Email: ${cleanEmail || 'Unknown'}`;
+}
+
+export type StudioSettingsSectionId = 'video' | 'voice' | 'captions' | 'extra';
+
+/**
+ * Returns the inspector settings tabs for the current studio mode:
+ * - Recap Studio (Pro Mod): VIDEO SIZE, Voice, Captions, Copyright Effects
+ * - Burmese Subtitles Only Mod (`captionsOnlyDedicated`): Captions, VIDEO SIZE, Copyright Effects (zero Recap/Voice tabs)
+ */
+export function getStudioSettingsTabs(
+  captionsOnlyDedicated: boolean
+): ReadonlyArray<{ id: StudioSettingsSectionId; label: string }> {
+  if (captionsOnlyDedicated) {
+    return [
+      { id: 'captions', label: 'Captions' },
+      { id: 'video', label: 'VIDEO SIZE' },
+      { id: 'extra', label: 'Copyright Effects' }
+    ];
+  }
+  return [
+    { id: 'video', label: 'VIDEO SIZE' },
+    { id: 'voice', label: 'Voice' },
+    { id: 'captions', label: 'Captions' },
+    { id: 'extra', label: 'Copyright Effects' }
+  ];
 }
 

@@ -99,6 +99,13 @@ import {
   normalizePlanIdToTier,
   getMaxGeminiApiKeysForTier,
   sanitizeGeminiApiKeyList,
+  FREE_BURMESE_FONT_ID,
+  FREE_DAILY_VIDEO_LIMIT,
+  formatVoiceLineProgressLabel,
+  isVoiceAllowedInMode,
+  resolveAllowedBurmeseFontStyle,
+  isSyntheticTestAccount,
+  formatTelegramUserContactLine,
   type UserPlanTier,
   type AdminApiKeyRecord,
   type AntiCopyrightEffects,
@@ -943,10 +950,12 @@ async function synthesizeGeminiProVoiceCuesWavBuffer(
   geminiVoiceName: string,
   jobId: string,
   totalDurationSec: number,
-  rethrowOnRotate = false
+  rethrowOnRotate = false,
+  onLineProgress?: (doneLines: number, totalLines: number) => void
 ): Promise<{ wavBuffer: Buffer; syncedCues: SubtitleCue[] } | null> {
   if (!cues.length) return null;
   if (cues.length <= 3) {
+    onLineProgress?.(0, cues.length);
     const combined = cues.map((c) => c.text.trim()).filter(Boolean).join(' ');
     const single = await synthesizeGeminiProVoiceWavBuffer(
       ai,
@@ -957,6 +966,7 @@ async function synthesizeGeminiProVoiceCuesWavBuffer(
       rethrowOnRotate
     );
     if (!single) return null;
+    onLineProgress?.(cues.length, cues.length);
     return {
       wavBuffer: single.wavBuffer,
       syncedCues: alignCuesProportionallyToAudioDuration(cues, single.durationMs)
@@ -966,6 +976,9 @@ async function synthesizeGeminiProVoiceCuesWavBuffer(
   const sampleRate = 24000;
   const blocks = groupCuesIntoTimedBlocks(cues, 25000);
   const blockAudio: Array<{ pcm: Buffer; durationMs: number } | null> = new Array(blocks.length).fill(null);
+  let doneLines = 0;
+  const totalLines = cues.length;
+  onLineProgress?.(0, totalLines);
 
   // Sequential pacing (concurrency = 1 with 350ms gap) prevents Gemini Pro TTS RPM 429 bursts on a single API key
   for (let blockIdx = 0; blockIdx < blocks.length; blockIdx++) {
@@ -985,6 +998,8 @@ async function synthesizeGeminiProVoiceCuesWavBuffer(
         durationMs: res.durationMs
       };
     }
+    doneLines += block.cues.length;
+    onLineProgress?.(doneLines, totalLines);
     if (blockIdx + 1 < blocks.length) {
       await new Promise((r) => setTimeout(r, 350));
     }
@@ -1134,7 +1149,8 @@ async function synthesizeNeuralSpokenWavBuffer(
   _pitchShiftEffect = false,
   totalDurationSec?: number,
   breathPauseMs = 100,
-  dynamicTempoFit = true
+  dynamicTempoFit = true,
+  onLineProgress?: (doneLines: number, totalLines: number) => void
 ): Promise<{ wavBuffer: Buffer; syncedCues: SubtitleCue[]; voiceEngineUsed: string } | null> {
   try {
     const edgeVoiceName = getEdgeNeuralVoiceName(targetLanguage, voiceGender);
@@ -1153,44 +1169,52 @@ async function synthesizeNeuralSpokenWavBuffer(
     // 1. Synthesize each sentence cue with genuine Microsoft Edge Neural TTS (`my-MM-ThihaNeural` / `my-MM-NilarNeural`)
     //    Use batchSize=2 to prevent Microsoft Edge WebSocket 503 throttling mid-video
     const cueMp3Buffers: Array<Buffer | null> = new Array(cues.length).fill(null);
+    const totalLines = cues.length;
+    let doneLines = 0;
+    onLineProgress?.(0, totalLines);
     const batchSize = cues.length > 14 ? 6 : 2;
     for (let b = 0; b < cues.length; b += batchSize) {
       const slice = cues.slice(b, b + batchSize);
       await Promise.all(
         slice.map(async (cue, idx) => {
-          const cleanText = cue.text.trim();
-          if (!cleanText) return;
-
-          // Primary: Microsoft Edge Neural TTS (`my-MM-ThihaNeural` / `my-MM-NilarNeural`) with voice-specific prosody
-          const edgeBuf = await synthesizeEdgeNeuralMp3(
-            cleanText,
-            edgeVoiceName,
-            voiceProfile.rate,
-            voiceProfile.pitch
-          );
-          if (edgeBuf && edgeBuf.length > 200) {
-            cueMp3Buffers[b + idx] = edgeBuf;
-            return;
-          }
-
-          // Fallback only if Edge WebSocket fails after retries
           try {
-            const ttsUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(
-              cleanText.slice(0, 175)
-            )}&tl=${tl}&client=gtx`;
-            const resp = await fetch(ttsUrl, {
-              headers: {
-                'User-Agent':
-                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
-              }
-            });
-            if (resp.ok) {
-              const arrBuf = await resp.arrayBuffer();
-              if (arrBuf.byteLength > 200) {
-                cueMp3Buffers[b + idx] = Buffer.from(arrBuf);
-              }
+            const cleanText = cue.text.trim();
+            if (!cleanText) return;
+
+            // Primary: Microsoft Edge Neural TTS (`my-MM-ThihaNeural` / `my-MM-NilarNeural`) with voice-specific prosody
+            const edgeBuf = await synthesizeEdgeNeuralMp3(
+              cleanText,
+              edgeVoiceName,
+              voiceProfile.rate,
+              voiceProfile.pitch
+            );
+            if (edgeBuf && edgeBuf.length > 200) {
+              cueMp3Buffers[b + idx] = edgeBuf;
+              return;
             }
-          } catch {}
+
+            // Fallback only if Edge WebSocket fails after retries
+            try {
+              const ttsUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(
+                cleanText.slice(0, 175)
+              )}&tl=${tl}&client=gtx`;
+              const resp = await fetch(ttsUrl, {
+                headers: {
+                  'User-Agent':
+                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+                }
+              });
+              if (resp.ok) {
+                const arrBuf = await resp.arrayBuffer();
+                if (arrBuf.byteLength > 200) {
+                  cueMp3Buffers[b + idx] = Buffer.from(arrBuf);
+                }
+              }
+            } catch {}
+          } finally {
+            doneLines += 1;
+            onLineProgress?.(doneLines, totalLines);
+          }
         })
       );
     }
@@ -3054,7 +3078,7 @@ async function transcribeAudioWithWorkersAi(
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
   // Support uploading video files up to 150MB in base64 JSON payload
   app.use(express.json({ limit: '150mb' }));
@@ -4832,7 +4856,7 @@ async function startServer() {
     }
   ): Promise<{ ok: true; payload: Record<string, any> } | { ok: false; statusCode: number; error: string; errorEn?: string; errorCode?: string }> {
     const {
-      isFreeMode = false,
+      isFreeMode: rawIsFreeMode = false,
       userGeminiApiKey,
       userGeminiApiKeys,
       userGroqApiKey,
@@ -4841,8 +4865,8 @@ async function startServer() {
       translateAudio = 'dub',
       scriptStyle = 'narrator',
       narrationTone = 'Dramatic',
-      targetLanguage = 'my',
-      voiceGender = 'male',
+      targetLanguage: rawTargetLanguage = 'my',
+      voiceGender: rawVoiceGender = 'male',
       customPrompt,
       transcriptText,
       title,
@@ -4858,11 +4882,11 @@ async function startServer() {
       sttModel = 'whisper-large-v3-turbo',
       breathPauseMs = 100,
       dynamicTempoFit = true,
-      subtitleConfig,
+      subtitleConfig: rawSubtitleConfig,
       blurEnabled = false,
       blurRegions = [],
       aspectRatio = 'original',
-      editConfig,
+      editConfig: rawEditConfig,
       isSttOnly = false,
       sttMode = 'translate',
       captionsEngine,
@@ -4905,11 +4929,28 @@ async function startServer() {
       speakerDiarization?: boolean;
     };
 
+    const isFreeMode = Boolean(
+      rawIsFreeMode || (callerAccess && !callerAccess.isAdmin && callerAccess.tier === 'free')
+    );
+    const targetLanguage: TargetLanguageCode = isFreeMode ? 'my' : rawTargetLanguage;
+    const voiceGender: VoiceGender =
+      isFreeMode && !isVoiceAllowedInMode(rawVoiceGender, true) ? 'male' : rawVoiceGender;
+    const subtitleConfig: SubtitleOverlayConfig | undefined =
+      isFreeMode && rawSubtitleConfig
+        ? {
+            ...rawSubtitleConfig,
+            fontStyle: resolveAllowedBurmeseFontStyle(rawSubtitleConfig.fontStyle, true),
+            subtitleLanguage: 'my'
+          }
+        : rawSubtitleConfig;
+    const editConfig = rawEditConfig;
+
     const effectiveServerEffects: Partial<AntiCopyrightEffects> = {
       outputHD: isFreeMode ? false : Boolean(effects?.outputHD ?? true),
       zoom: isFreeMode ? false : Boolean(effects?.zoom),
       mirror: Boolean(effects?.mirror ?? mirrorFlip),
       colorShift: Boolean(effects?.colorShift),
+      colorShiftPreset: effects?.colorShiftPreset,
       crop: Boolean(effects?.crop),
       grain: Boolean(effects?.grain),
       pitchShift: Boolean(effects?.pitchShift ?? pitchShift)
@@ -4943,8 +4984,10 @@ async function startServer() {
       isFreeMode && editConfig
         ? {
             ...editConfig,
-            watermarkText: { ...editConfig.watermarkText, enabled: false },
-            brandLogo: { ...editConfig.brandLogo, enabled: false }
+            watermarkText: { ...editConfig.watermarkText, enabled: false, text: '' },
+            brandLogo: { ...editConfig.brandLogo, enabled: false, dataUrl: undefined },
+            timedBlurs: [],
+            timedTexts: []
           }
         : editConfig;
 
@@ -5050,8 +5093,8 @@ async function startServer() {
       return {
         ok: false,
         statusCode: 400,
-        error: `Free Mode တွင် ဗီဒီယို ၁ ပုဒ်လျှင် အများဆုံး 2:40 မိနစ် (${FREE_MAX_DURATION_SEC}s) အထိသာ ရပါသည်။`,
-        errorEn: `Free Mode limit is max 2:40 minutes (${FREE_MAX_DURATION_SEC}s) per video.`
+        error: `Free Mode တွင် ဗီဒီယို ၁ ပုဒ်လျှင် အများဆုံး 2:30 မိနစ် (${FREE_MAX_DURATION_SEC}s) အထိသာ ရပါသည်။`,
+        errorEn: `Free Mode limit is max 2:30 minutes (${FREE_MAX_DURATION_SEC}s) per video.`
       };
     }
 
@@ -6458,7 +6501,15 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
     let voiceoverWavBuffer: Buffer | null = null;
     const voiceDef = VOICE_OPTIONS.find((v) => v.id === voiceGender) || VOICE_OPTIONS[0];
     if (!isCaptionsOnlyMode) {
-      onProgress(74, 'Generating voiceover...');
+      const totalVoiceLines = finalCues.length;
+      const emitVoiceLineProgress = (doneLines: number, totalLines: number) => {
+        const safeTot = Math.max(1, totalLines || totalVoiceLines);
+        const ratio = Math.min(1, Math.max(0, doneLines / safeTot));
+        const pct = Math.min(83, Math.round(74 + ratio * 9));
+        onProgress(pct, formatVoiceLineProgressLabel(doneLines, safeTot));
+      };
+      emitVoiceLineProgress(0, totalVoiceLines);
+
       const useGeminiPrimary =
         !isFreeMode &&
         (ttsEngine === 'gemini-3.8-flash-lite-tts' ||
@@ -6475,7 +6526,8 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
               voiceDef.geminiVoice,
               jobId,
               safeDuration,
-              true
+              true,
+              emitVoiceLineProgress
             );
           let geminiTtsResult =
             effectiveUserGeminiKeys.length > 0
@@ -6510,7 +6562,8 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
           pitchShift,
           safeDuration,
           breathPauseMs,
-          dynamicTempoFit
+          dynamicTempoFit,
+          emitVoiceLineProgress
         );
 
         if (neuralResult) {
@@ -6529,7 +6582,8 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
               voiceDef.geminiVoice,
               jobId,
               safeDuration,
-              true
+              true,
+              emitVoiceLineProgress
             );
           let geminiFallbackResult =
             effectiveUserGeminiKeys.length > 0
@@ -6793,16 +6847,16 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
       return;
     }
 
-    const isFreeReq = Boolean(req.body?.isFreeMode);
+    const pipelineCaller = resolveCallerPlanAndKeys(req, req.body);
+    const isFreeReq = (!pipelineCaller.isAdmin && pipelineCaller.tier === 'free') || Boolean(req.body?.isFreeMode);
     const reqDurationSec = Math.max(1, Number(req.body?.durationSec) || 15);
-    const reqVoiceGender = req.body?.voiceGender as VoiceGender | undefined;
 
     if (isFreeReq) {
       if (reqDurationSec > FREE_MAX_DURATION_SEC + 2) {
         res.status(400).json({
           ok: false,
-          error: `Free Mode တွင် ဗီဒီယို ၁ ပုဒ်လျှင် အများဆုံး 2:40 မိနစ် (${FREE_MAX_DURATION_SEC}s) အထိသာ ရပါသည်။`,
-          error_en: `Free Mode limit is max 2:40 minutes (${FREE_MAX_DURATION_SEC}s) per video.`
+          error: `Free Mode တွင် ဗီဒီယို ၁ ပုဒ်လျှင် အများဆုံး 2:30 မိနစ် (${FREE_MAX_DURATION_SEC}s) အထိသာ ရပါသည်။`,
+          error_en: `Free Mode limit is max 2:30 minutes (${FREE_MAX_DURATION_SEC}s) per video.`
         });
         return;
       }
@@ -6836,7 +6890,14 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
       req.headers['x-test-suppress-telegram'] === '1';
 
     const finalizePaidModeCompletion = (payload: Record<string, any>) => {
-      if (isFreeReq) return;
+      if (isFreeReq) {
+        const freeSnapAfter = recordUserFreeUsage(authUser.userId);
+        payload.server_deducted = true;
+        payload.is_free_mode = true;
+        payload.free_remaining = freeSnapAfter.freeRemaining;
+        payload.free_limit = freeSnapAfter.freeLimit;
+        return;
+      }
       const effectiveDur = Math.max(1, Number(payload?.duration_sec) || reqDurationSec);
       const usageAfter = recordUserPaidUsage(authUser.userId);
       payload.server_deducted = true;
@@ -6863,7 +6924,6 @@ Generate concise, natural, strictly increasing millisecond cues covering 0ms to 
       }
     };
 
-    const pipelineCaller = resolveCallerPlanAndKeys(req, req.body);
     if (!pipelineCaller.isAdmin && pipelineCaller.userGeminiKeys.length === 0) {
       res.status(403).json({
         ok: false,
@@ -9857,14 +9917,8 @@ Strict Video-Scan & Title Rules:
     lastMode?: 'free' | 'paid';
   }
 
-  function isSyntheticTestUser(userId?: string, email?: string): boolean {
-    const uid = String(userId || '').trim().toLowerCase();
-    const em = String(email || '').trim().toLowerCase();
-    return (
-      uid.startsWith('test-user-') ||
-      em.endsWith('@ttakb.site') ||
-      em.endsWith('@example.com')
-    );
+  function isSyntheticTestUser(userId?: string, email?: string, name?: string): boolean {
+    return isSyntheticTestAccount(userId, email, name);
   }
 
   function loadUsers(): StoredUserAccount[] {
@@ -9872,7 +9926,7 @@ Strict Video-Scan & Title Rules:
       if (fs.existsSync(USERS_FILE)) {
         const parsed = JSON.parse(fs.readFileSync(USERS_FILE, 'utf-8'));
         if (Array.isArray(parsed)) {
-          return parsed.filter((u: StoredUserAccount) => !isSyntheticTestUser(u?.userId, u?.email));
+          return parsed.filter((u: StoredUserAccount) => !isSyntheticTestUser(u?.userId, u?.email, u?.name));
         }
       }
     } catch {}
@@ -9881,7 +9935,7 @@ Strict Video-Scan & Title Rules:
 
   function saveUsers(users: StoredUserAccount[]) {
     try {
-      const cleaned = users.filter((u) => !isSyntheticTestUser(u?.userId, u?.email));
+      const cleaned = users.filter((u) => !isSyntheticTestUser(u?.userId, u?.email, u?.name));
       fs.writeFileSync(USERS_FILE, JSON.stringify(cleaned, null, 2), 'utf-8');
     } catch (e) {
       console.warn('Error saving users:', e);
@@ -10248,6 +10302,7 @@ Strict Video-Scan & Title Rules:
     usage: ReturnType<typeof getUserFreeUsageSnapshot>;
   }) {
     try {
+      if (isSyntheticTestUser(opts.userId, opts.email, opts.name)) return;
       const stats = getWebsiteUserStats();
       const durSec = Math.max(0, Math.round(opts.durationSec || 0));
       const durLabel =
@@ -10259,7 +10314,7 @@ Strict Video-Scan & Title Rules:
         `💎 [PAID MODE · UNLIMITED] ဗီဒီယို ထုတ်ယူပြီးစီးမှု`,
         `━━━━━━━━━━━━━━━━━━━`,
         `🪪 User ID: ${opts.userId}`,
-        `📧 Gmail / Email: ${opts.email || 'Unknown'}`,
+        formatTelegramUserContactLine({ email: opts.email }),
         `🎬 Studio Mode: ${opts.modeLabel || 'Paid Mode Studio'} (${durLabel})`,
         `⚡ အဆင့်: PAID MODE (Unlimited)`,
         `📊 ယနေ့ Paid Mode ဗီဒီယို: ${opts.usage.paidVideosToday} ပုဒ်`,
@@ -10412,6 +10467,9 @@ Strict Video-Scan & Title Rules:
 
   async function notifyNewUserSignup(user: StoredUserAccount) {
     try {
+      if (isSyntheticTestUser(user.userId, user.email, user.name)) {
+        return;
+      }
       const stats = getWebsiteUserStats();
       const methodLabel =
         user.provider === 'google'
@@ -10424,7 +10482,11 @@ Strict Video-Scan & Title Rules:
         `━━━━━━━━━━━━━━━━━━━`,
         `🪪 User ID: ${user.userId}`,
         `👤 Name: ${user.name}`,
-        `📧 Gmail / Email: ${user.email}`,
+        formatTelegramUserContactLine({
+          email: user.email,
+          provider: user.provider,
+          telegramChatId: user.telegramChatId
+        }),
         `🔐 Login Method: ${methodLabel}`,
         `🆓 Free Daily Usage: 0 / ${FREE_DAILY_VIDEO_LIMIT_SERVER} ပုဒ် (သုံးမထားသေးပါ)`,
         `━━━━━━━━━━━━━━━━━━━`,
@@ -10689,7 +10751,7 @@ Strict Video-Scan & Title Rules:
         `💎 Paid Mode ဗီဒီယို: ယနေ့ ${stats.totalPaidVideosToday} ပုဒ် | စုစုပေါင်း ${stats.totalPaidVideosAllTime} ပုဒ်`,
         `━━━━━━━━━━━━━━━━━━━`,
         `📦 Plan ဈေးနှုန်းများ:`,
-        `  • 🆓 Free Mod: 0 MMK (5/day · 2:40m · 2 Gemini Keys)`,
+        `  • 🆓 Free Mod: 0 MMK (All Modes · 5/day · 2:30m · 2 Gemini Keys)`,
         `  • ⭐ Pro Plan: 25,000 MMK (1080p · Captions Only · Dub 7m · 5 Keys)`,
         `  • 👑 Pro Max: 45,000 MMK (Dub Video စဆုံး · Pro Director · 10 Keys)`,
         `━━━━━━━━━━━━━━━━━━━`,
@@ -11209,7 +11271,11 @@ Strict Video-Scan & Title Rules:
             return [
               `🪪 User ID: ${u.userId}`,
               `👤 Name: ${u.name}`,
-              `📧 Gmail / Email: ${u.email}`,
+              formatTelegramUserContactLine({
+                email: u.email,
+                provider: u.provider,
+                telegramChatId: u.telegramChatId
+              }),
               banLine,
               `🏷️ Plan / အဆင့်: ${typeText}`,
               `💎 Paid ဗီဒီယို: ယနေ့ ${u.usage.paidVideosToday} ပုဒ် | စုစုပေါင်း ${u.usage.totalPaidVideos} ပုဒ်`,
@@ -11259,9 +11325,9 @@ Strict Video-Scan & Title Rules:
                 `💎 [TTAK RECAP] Plan ဈေးနှုန်းနှင့် Feature ကွာခြားချက်များ`,
                 `━━━━━━━━━━━━━━━━━━━`,
                 `🆓 FREE MOD — 0 MMK`,
-                `• Free Recap: 5 ပုဒ်/နေ့ · 2:40 မိနစ်ထိ · 720p`,
+                `• All Modes: 5 ပုဒ်/နေ့ · 2:30 မိနစ်ထိ · 720p (Free Features)`,
                 `• ကိုယ်ပိုင် Gemini API Key: 2 ခုထိ (Auto-Rotate)`,
-                `• 🔒 Lock: Paid Mode Studio · Translate Captions Only · Dub Video · Pro Director Flow`,
+                `• 🔒 Lock: Paid Voices · Extra Fonts · 1080p · Overlays · >2:30m Video`,
                 `━━━━━━━━━━━━━━━━━━━`,
                 `⭐ PRO PLAN — 25,000 MMK`,
                 `• Paid Mode Studio 1080p HD (Unlimited)`,
@@ -11763,8 +11829,8 @@ Strict Video-Scan & Title Rules:
                 `💎 [TTAK RECAP] Plan ဈေးနှုန်းနှင့် Feature ကွာခြားချက်များ`,
                 `━━━━━━━━━━━━━━━━━━━`,
                 `🆓 FREE MOD — 0 MMK`,
-                `• Free Recap (5/day · 2:40m · 720p) · 2 Gemini Keys`,
-                `• 🔒 Lock: Paid Studio · Captions Only · Dub Video · Pro Director`,
+                `• All Modes (5/day · 2:30m · 720p) · 2 Gemini Keys`,
+                `• 🔒 Lock: Paid Voices · Extra Fonts · 1080p · Overlays · >2:30m Video`,
                 `━━━━━━━━━━━━━━━━━━━`,
                 `⭐ PRO PLAN — 25,000 MMK`,
                 `• Paid Studio 1080p · Captions Only (AI Voice မပါ)`,
@@ -13502,17 +13568,20 @@ Strict Video-Scan & Title Rules:
         createdAt: Date.now()
       };
 
-      users.push(newUser);
-      saveUsers(users);
+      const isSynthetic = isSyntheticTestUser(newUser.userId, newUser.email, newUser.name);
+      if (!isSynthetic) {
+        users.push(newUser);
+        saveUsers(users);
 
-      // Initialize 0-credit balance record for the new user
-      const balances = loadUserBalances();
-      if (!balances[newUser.userId]) {
-        balances[newUser.userId] = { credits: 0, activePlanId: 'free', lastUpdated: Date.now() };
-        saveUserBalances(balances);
+        // Initialize 0-credit balance record for the new user
+        const balances = loadUserBalances();
+        if (!balances[newUser.userId]) {
+          balances[newUser.userId] = { credits: 0, activePlanId: 'free', lastUpdated: Date.now() };
+          saveUserBalances(balances);
+        }
+
+        notifyNewUserSignup(newUser).catch(() => {});
       }
-
-      notifyNewUserSignup(newUser).catch(() => {});
 
       const token = createSessionForUser(newUser);
       setAuthSessionCookies(res, token, newUser);
@@ -13994,7 +14063,7 @@ Strict Video-Scan & Title Rules:
         if (!cfg) return false;
         return await downloadR2ObjectToFile(cfg, r2ObjectKey, destPath);
       },
-      authorizeCreditRun: (req) => {
+      authorizeCreditRun: (req, { durationSec }) => {
         const authUser = resolveAuthenticatedUser(req);
         if (!authUser) {
           return {
@@ -14013,14 +14082,38 @@ Strict Video-Scan & Title Rules:
           };
         }
         const caller = resolveCallerPlanAndKeys(req, {});
-        if (!caller.isAdmin && caller.tier !== 'pro-max') {
+        const isFreeTier = !caller.isAdmin && caller.tier === 'free';
+        if (isFreeTier) {
+          const freeSnap = getUserFreeUsageSnapshot(authUser.userId);
+          if (freeSnap.freeRemaining <= 0) {
+            return {
+              ok: false,
+              status: 429,
+              requiredCredits: 0,
+              currentCredits: 0,
+              error: `ယနေ့ Free Mod ကန့်သတ်ချက် (${freeSnap.freeLimit} ပုဒ်) ပြည့်သွားပါပြီ။ Paid Mode သို့ Upgrade လုပ်ပါ။`
+            };
+          }
+          if (typeof durationSec === 'number' && durationSec > FREE_MAX_DURATION_SEC + 2) {
+            return {
+              ok: false,
+              status: 403,
+              requiredCredits: 0,
+              currentCredits: 0,
+              error: `Free Mod တွင် ဗီဒီယို ၁ ပုဒ်လျှင် အများဆုံး 2:30 မိနစ် (${FREE_MAX_DURATION_SEC}s) အထိသာ ရပါသည်။`
+            };
+          }
           return {
-            ok: false,
-            status: 403,
+            ok: true,
+            userId: authUser.userId,
+            email: authUser.email,
+            name: authUser.name,
             requiredCredits: 0,
             currentCredits: 0,
-            error:
-              'Pro Director Flow ကို Pro Max (45,000 MMK) Plan တွင်သာ အသုံးပြုနိုင်ပါသည်။ Plans စာမျက်နှာတွင် Pro Max သို့ Upgrade လုပ်ပါ။'
+            isFreeTier: true,
+            tier: 'free',
+            freeRemaining: freeSnap.freeRemaining,
+            suppressTelegram: true
           };
         }
         const balSnap = getEffectiveUserBalance(authUser.userId, authUser.email);
@@ -14034,10 +14127,20 @@ Strict Video-Scan & Title Rules:
           name: authUser.name,
           requiredCredits: 0,
           currentCredits: balSnap.credits,
+          isFreeTier: false,
+          tier: caller.tier,
           suppressTelegram
         };
       },
-      chargeCreditRun: ({ userId, email, name, durationSec, suppressTelegram }) => {
+      chargeCreditRun: ({ userId, email, name, durationSec, suppressTelegram, isFreeTier }) => {
+        if (isFreeTier) {
+          const freeAfter = recordUserFreeUsage(userId);
+          return {
+            deducted: 0,
+            remainingCredits: 0,
+            freeRemainingAfter: freeAfter.freeRemaining
+          };
+        }
         const balSnap = getEffectiveUserBalance(userId, email);
         const usageAfter = recordUserPaidUsage(userId);
         if (!suppressTelegram) {
@@ -14046,7 +14149,7 @@ Strict Video-Scan & Title Rules:
             email,
             name,
             durationSec,
-            modeLabel: 'Pro Director Flow (Pro Max)',
+            modeLabel: 'Pro Director Flow',
             usage: usageAfter
           }).catch(() => {});
         }
@@ -14071,6 +14174,8 @@ Strict Video-Scan & Title Rules:
           maxGeminiKeys: c.maxGeminiKeys
         };
       },
+      getFreeUsage: (userId) => getUserFreeUsageSnapshot(userId),
+      recordFreeUsage: (userId) => recordUserFreeUsage(userId),
       synthesizeEdgeNeuralMp3: async (text, edgeVoiceName, rateStr, pitchStr) => {
         const buf = await synthesizeEdgeNeuralMp3(
           text,

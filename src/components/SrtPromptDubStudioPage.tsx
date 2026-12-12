@@ -33,13 +33,18 @@ import {
   Wand2
 } from 'lucide-react';
 import {
+  FREE_DAILY_VIDEO_LIMIT,
+  FREE_MAX_DURATION_SEC,
   PRO_DUB_VIDEO_MAX_MINUTES,
   VOICE_OPTIONS,
   formatDuration,
+  formatVoiceLineProgressLabel,
   getClientAuthHeaders,
   getMaxGeminiApiKeysForTier,
   getUserGeminiKeysPayload,
   getVoicePreviewSampleText,
+  isDurationAllowedForTier,
+  isVoiceAllowedInMode,
   type UserPlanTier,
   type VoiceOptionMeta
 } from '../utils/recapEngine';
@@ -54,6 +59,7 @@ import { playUiSound } from '../utils/soundEffects';
 import {
   DEFAULT_DUB_EDIT_SETTINGS,
   DEFAULT_DUB_VOICE_CONFIG,
+  sanitizeDubEditSettingsForTier,
   type DubEditSettings,
   type DubScriptSegment,
   type DubVideoRecapJobRecord,
@@ -92,6 +98,9 @@ export interface SrtPromptDubStudioPageProps {
   uiLang: 'my' | 'en';
   userTier?: UserPlanTier;
   isOwnerAdmin?: boolean;
+  freeRemaining?: number;
+  freeLimit?: number;
+  onFreeUsageConsumed?: (remaining?: number) => void;
   onBack: () => void;
   onNavigateToWallet?: () => void;
   onJobCreatedOrUpdated?: (job: PublicStudioJob) => void;
@@ -182,11 +191,17 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
   uiLang,
   userTier = 'pro-max',
   isOwnerAdmin = false,
+  freeRemaining,
+  freeLimit,
+  onFreeUsageConsumed,
   onBack,
   onNavigateToWallet,
   onJobCreatedOrUpdated
 }) => {
   const isMy = uiLang === 'my';
+  const isFreeTier = !isOwnerAdmin && userTier === 'free';
+  const effectiveFreeLimit = Math.max(1, freeLimit ?? FREE_DAILY_VIDEO_LIMIT);
+  const effectiveFreeRemaining = Math.max(0, freeRemaining ?? effectiveFreeLimit);
   const isProSevenMinCapped = !isOwnerAdmin && userTier === 'pro';
   const maxTierGeminiKeys = isOwnerAdmin ? 10 : getMaxGeminiApiKeysForTier(userTier);
 
@@ -277,6 +292,13 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
   }, []);
 
   useEffect(() => {
+    if (!isFreeTier) return;
+    setVoiceTab('free');
+    setSelectedVoiceId((prev) => (isVoiceAllowedInMode(prev, true) ? prev : 'male'));
+    setEditSettingsDraft((prev) => sanitizeDubEditSettingsForTier(prev, true));
+  }, [isFreeTier]);
+
+  useEffect(() => {
     return () => {
       abortPollRef.current = true;
       if (localVideoUrl) {
@@ -344,12 +366,15 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
     return parts;
   }, [editSettingsDraft]);
 
-  const r2Configured = Boolean(r2Status?.configured || studioJob?.storageMode === 'r2_direct');
+  const r2Configured = !isFreeTier && Boolean(r2Status?.configured || studioJob?.storageMode === 'r2_direct');
 
   // ---- Save Paid Mod Edit Settings to server job (if created) ----
   const saveEditSettingsToServer = useCallback(
     async (nextSettings?: DubEditSettings, silent = false) => {
-      const payloadSettings = nextSettings || editSettingsDraft;
+      const rawSettings = nextSettings || editSettingsDraft;
+      const payloadSettings = isFreeTier
+        ? sanitizeDubEditSettingsForTier(rawSettings, true)
+        : rawSettings;
       if (!studioJob) {
         if (!silent) {
           playUiSound('success');
@@ -429,6 +454,17 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
     if (!file) return;
     setBanner(null);
 
+    if (isFreeTier && effectiveFreeRemaining <= 0) {
+      playUiSound('blocked');
+      setBanner({
+        kind: 'err',
+        text: isMy
+          ? `ယနေ့ Free Mode ပမာဏ (${effectiveFreeLimit}/${effectiveFreeLimit} ပုဒ်) ပြည့်သွားပါပြီ။ ဆက်သုံးရန် Paid Plan ဝယ်ယူပါ။`
+          : `Daily Free Mode quota (${effectiveFreeLimit}/${effectiveFreeLimit}) reached. Upgrade to continue.`
+      });
+      return;
+    }
+
     const previewBlobUrl = URL.createObjectURL(file);
     try {
       const probedDurationSec = await new Promise<number>((resolve) => {
@@ -438,6 +474,17 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
         v.onloadedmetadata = () => resolve(Number.isFinite(v.duration) ? v.duration : 0);
         v.onerror = () => resolve(0);
       });
+      if (isFreeTier && !isDurationAllowedForTier(probedDurationSec, isFreeTier ? 'free' : 'pro')) {
+        URL.revokeObjectURL(previewBlobUrl);
+        playUiSound('blocked');
+        setBanner({
+          kind: 'err',
+          text: isMy
+            ? `Free Mode တွင် ဗီဒီယို 2:30 မိနစ် (150s) အထိသာ ရပါသည် (လက်ရှိ ${formatDuration(probedDurationSec)})။ Paid Mode သို့ Upgrade လုပ်ပါ။`
+            : `Selected video (${formatDuration(probedDurationSec)}) exceeds the 2:30 (${FREE_MAX_DURATION_SEC}s) Free Mode limit.`
+        });
+        return;
+      }
       if (isProSevenMinCapped && probedDurationSec > PRO_DUB_VIDEO_MAX_MINUTES * 60 + 2) {
         URL.revokeObjectURL(previewBlobUrl);
         playUiSound('blocked');
@@ -467,7 +514,7 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
           if (detail) setUploadDetail(detail);
         },
         'recap',
-        true
+        !isFreeTier
       );
       setUploadPct(95);
       setUploadDetail(isMy ? 'ဗီဒီယိုအချက်အလက် စစ်ဆေးနေပါသည်...' : 'Inspecting video & creating workspace...');
@@ -560,8 +607,8 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
       setSrtText(rawContent);
       playUiSound('success');
 
-      // Mirror original .srt to Cloudflare R2 when configured without losing timestamps
-      if (r2Status?.configured) {
+      // Mirror original .srt to Cloudflare R2 when configured without losing timestamps (Paid only)
+      if (!isFreeTier && r2Status?.configured) {
         const uploadedSrt = await uploadSrtToR2Direct(file).catch(() => null);
         if (uploadedSrt?.r2SrtKey) {
           setR2SrtKey(uploadedSrt.r2SrtKey);
@@ -571,8 +618,8 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
       setBanner({
         kind: 'ok',
         text: isMy
-          ? `"${file.name}" SRT ဖိုင် ထည့်သွင်းပြီးပါပြီ${r2Status?.configured ? ' (Cloudflare R2 synced)' : ''}။`
-          : `Loaded "${file.name}"${r2Status?.configured ? ' (synced to Cloudflare R2)' : ''}.`
+          ? `"${file.name}" SRT ဖိုင် ထည့်သွင်းပြီးပါပြီ${!isFreeTier && r2Status?.configured ? ' (Cloudflare R2 synced)' : ''}။`
+          : `Loaded "${file.name}"${!isFreeTier && r2Status?.configured ? ' (synced to Cloudflare R2)' : ''}.`
       });
     } catch {
       setBanner({ kind: 'err', text: 'Could not read .srt file.' });
@@ -617,6 +664,16 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
   const handlePreviewVoice = async (e: React.MouseEvent, voice: VoiceOptionMeta) => {
     e.stopPropagation();
     setPreviewErr(null);
+
+    if (isFreeTier && voice.tier === 'pro') {
+      playUiSound('blocked');
+      setPreviewErr(
+        isMy
+          ? 'Paid Pro AI အသံများကို Paid Mode တွင်သာ အသုံးပြုနိုင်ပါသည်။'
+          : 'Paid Pro AI voices require a Paid Plan.'
+      );
+      return;
+    }
 
     if (playingVoiceId === voice.id) {
       stopPreviewAudio();
@@ -691,6 +748,9 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
       }
       const latest = data.job as PublicStudioJob;
       setStudioJob(latest);
+      if (typeof latest.freeRemainingAfter === 'number') {
+        onFreeUsageConsumed?.(latest.freeRemainingAfter);
+      }
       onJobCreatedOrUpdated?.(latest);
       onTick(latest);
 
@@ -717,6 +777,16 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
           : 'Please upload a video first.'
       });
       setSubScreen('import');
+      return;
+    }
+    if (isFreeTier && effectiveFreeRemaining <= 0 && !studioJob.freeUsageRecorded) {
+      playUiSound('blocked');
+      setBanner({
+        kind: 'err',
+        text: isMy
+          ? `ယနေ့ Free Mode ပမာဏ (${effectiveFreeLimit}/${effectiveFreeLimit} ပုဒ်) ပြည့်သွားပါပြီ။`
+          : `Daily Free Mode quota (${effectiveFreeLimit}/${effectiveFreeLimit}) reached.`
+      });
       return;
     }
     if (parsedSrt.segments.length === 0) {
@@ -793,20 +863,24 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
       }
 
       const afterVoice = await pollJobUntilStageDone(studioJob.jobId, 'voiceStatus', (latest) => {
-        const doneClips = (latest.voiceClips || []).filter(
-          (c) => c.status === 'COMPLETED' || c.status === 'NEEDS_REVIEW'
-        ).length;
-        const total = Math.max(1, latest.script?.length || parsedSrt.segments.length);
+        const doneClips =
+          typeof latest.voiceDoneCount === 'number'
+            ? latest.voiceDoneCount
+            : (latest.voiceClips || []).filter(
+                (c) => c.status === 'COMPLETED' || c.status === 'NEEDS_REVIEW'
+              ).length;
+        const total = Math.max(
+          1,
+          typeof latest.voiceTotalCount === 'number' && latest.voiceTotalCount > 0
+            ? latest.voiceTotalCount
+            : latest.script?.length || parsedSrt.segments.length
+        );
         const pct =
           mode === 'voice_only'
             ? 28 + Math.round((doneClips / total) * 70)
             : 28 + Math.round((doneClips / total) * 34);
         setPipelinePct(Math.min(mode === 'voice_only' ? 98 : 62, pct));
-        setPhaseMessage(
-          isMy
-            ? `အသံသွင်းနေပါသည် (${doneClips}/${total})...`
-            : `Synthesizing voice clips (${doneClips}/${total})...`
-        );
+        setPhaseMessage(formatVoiceLineProgressLabel(doneClips, total, uiLang));
       });
 
       if (mode === 'voice_only') {
@@ -1207,34 +1281,38 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
         {/* Tier Duration Limit Banner */}
         <div
           className={`rounded-2xl border px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs ${
-            isProSevenMinCapped
+            isFreeTier || isProSevenMinCapped
               ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
               : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
           }`}
         >
           <div className="flex items-center gap-2 min-w-0">
-            {isProSevenMinCapped ? (
+            {isFreeTier || isProSevenMinCapped ? (
               <Lock className="size-4 shrink-0 text-amber-500" />
             ) : (
               <Crown className="size-4 shrink-0 text-emerald-500" />
             )}
             <span className="font-semibold leading-snug">
-              {isProSevenMinCapped
+              {isFreeTier
                 ? isMy
-                  ? `Pro Plan: ${PRO_DUB_VIDEO_MAX_MINUTES} မိနစ်ထိ · Pro Max (45k): Video စဆုံး`
-                  : `Pro Plan: Up to ${PRO_DUB_VIDEO_MAX_MINUTES}m · Pro Max: Full Video`
-                : isMy
-                  ? 'Pro Max Unlocked · SRT Prompt Dub Studio + Paid Mod Edit + Cloudflare R2'
-                  : 'Pro Max Unlocked · SRT Prompt Dub Studio + Paid Mod Edit + Cloudflare R2'}
+                  ? `Free Mode: တစ်ရက် ${effectiveFreeLimit} ပုဒ် (${effectiveFreeRemaining} ကျန်) · 2:30 မိနစ်ထိ · Paid Tools Lock`
+                  : `Free Mode: ${effectiveFreeRemaining}/${effectiveFreeLimit} left today · Max 2:30m · Paid tools locked`
+                : isProSevenMinCapped
+                  ? isMy
+                    ? `Pro Plan: ${PRO_DUB_VIDEO_MAX_MINUTES} မိနစ်ထိ · Pro Max (45k): Video စဆုံး`
+                    : `Pro Plan: Up to ${PRO_DUB_VIDEO_MAX_MINUTES}m · Pro Max: Full Video`
+                  : isMy
+                    ? 'Pro Max Unlocked · SRT Prompt Dub Studio + Paid Mod Edit + Cloudflare R2'
+                    : 'Pro Max Unlocked · SRT Prompt Dub Studio + Paid Mod Edit + Cloudflare R2'}
             </span>
           </div>
-          {isProSevenMinCapped && onNavigateToWallet && (
+          {(isFreeTier || isProSevenMinCapped) && onNavigateToWallet && (
             <button
               type="button"
               onClick={onNavigateToWallet}
               className="shrink-0 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 px-2.5 py-1 text-[11px] font-extrabold cursor-pointer"
             >
-              {isMy ? 'Pro Max (45k)' : 'Upgrade'}
+              {isFreeTier ? (isMy ? 'Paid Mode' : 'Upgrade') : isMy ? 'Pro Max (45k)' : 'Upgrade'}
             </button>
           )}
         </div>
@@ -1309,9 +1387,17 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
             <div className="flex items-center gap-2.5 min-w-0">
               <ImageIcon className="size-4.5 text-amber-500 shrink-0" />
               <div className="min-w-0">
-                <p className="text-sm font-extrabold text-stone-900 dark:text-white truncate">
-                  {isMy ? 'Video ရှေ့ဆုံး Thumbnail ထည့်မည်' : 'Intro Thumbnail (0:00 Cover)'}
-                </p>
+                <div className="flex items-center gap-1.5">
+                  <p className="text-sm font-extrabold text-stone-900 dark:text-white truncate">
+                    {isMy ? 'Video ရှေ့ဆုံး Thumbnail ထည့်မည်' : 'Intro Thumbnail (0:00 Cover)'}
+                  </p>
+                  {isFreeTier && (
+                    <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-700 dark:text-amber-300 shrink-0">
+                      <Lock className="size-2.5" />
+                      Paid
+                    </span>
+                  )}
+                </div>
                 <p className="text-[11px] text-stone-500 dark:text-slate-400 truncate">
                   {isMy
                     ? 'ဗီဒီယိုအစ 0:00 မှာ Cover Thumbnail ပုံထည့်ပေးမည်'
@@ -1322,9 +1408,14 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
             <button
               type="button"
               role="switch"
-              aria-checked={Boolean(thumb?.enabled)}
+              aria-checked={!isFreeTier && Boolean(thumb?.enabled)}
               aria-label="Enable Intro Thumbnail"
+              disabled={isFreeTier}
               onClick={() => {
+                if (isFreeTier) {
+                  playUiSound('blocked');
+                  return;
+                }
                 playUiSound('select');
                 setEditSettingsDraft((prev) => ({
                   ...prev,
@@ -1334,19 +1425,19 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
                   }
                 }));
               }}
-              className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border-2 border-transparent transition-colors cursor-pointer ${
-                thumb?.enabled ? 'bg-amber-500' : 'bg-stone-300 dark:bg-slate-700'
+              className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border-2 border-transparent transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                !isFreeTier && thumb?.enabled ? 'bg-amber-500' : 'bg-stone-300 dark:bg-slate-700'
               }`}
             >
               <span
                 className={`pointer-events-none block size-5.5 rounded-full bg-white shadow-sm transition-transform ${
-                  thumb?.enabled ? 'translate-x-5' : 'translate-x-0.5'
+                  !isFreeTier && thumb?.enabled ? 'translate-x-5' : 'translate-x-0.5'
                 }`}
               />
             </button>
           </div>
 
-          {thumb?.enabled && (
+          {!isFreeTier && thumb?.enabled && (
             <div className="flex items-center gap-3 pt-2 border-t border-stone-200/70 dark:border-slate-800">
               {thumb.dataUrl ? (
                 <img
@@ -2064,6 +2155,8 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
 
           <DubVideoEditStudio
             uiLang={uiLang}
+            isFreeTier={isFreeTier}
+            onUpgradeClick={onNavigateToWallet}
             videoFileUrl={localVideoUrl || studioJob?.sourceVideoStreamUrl || null}
             voiceoverAudioUrl={studioJob?.masterNarrationUrl || null}
             videoDurationSec={(studioJob?.inspection?.durationMs || 60_000) / 1000}
@@ -2391,7 +2484,7 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
                       : 'text-stone-600 dark:text-slate-400 hover:text-stone-900 dark:hover:text-white'
                   }`}
                 >
-                  <Crown className="size-3" />
+                  {isFreeTier ? <Lock className="size-3" /> : <Crown className="size-3" />}
                   <span>{isMy ? `Paid Pro AI (${proVoices.length})` : `Paid Pro AI (${proVoices.length})`}</span>
                 </button>
               </div>
@@ -2405,6 +2498,28 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
               </p>
             )}
 
+            {isFreeTier && voiceTab === 'pro' && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+                <span className="flex items-center gap-1.5 font-semibold">
+                  <Lock className="size-3.5 text-amber-500 shrink-0" />
+                  <span>
+                    {isMy
+                      ? 'Paid Pro AI အသံ ၈ မျိုးကို Paid Mode တွင်သာ ရွေးချယ်အသုံးပြုနိုင်ပါသည်။'
+                      : '8 Studio Pro voices are locked in Free Mode. Upgrade to Paid Plan to unlock.'}
+                  </span>
+                </span>
+                {onNavigateToWallet && (
+                  <button
+                    type="button"
+                    onClick={onNavigateToWallet}
+                    className="rounded-lg bg-amber-500 hover:bg-amber-400 px-2.5 py-1 text-[10px] font-extrabold text-slate-950 cursor-pointer"
+                  >
+                    {isMy ? 'Upgrade Paid' : 'Upgrade'}
+                  </button>
+                )}
+              </div>
+            )}
+
             {previewErr && (
               <p className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] font-semibold text-amber-800 dark:text-amber-200">
                 {previewErr}
@@ -2416,6 +2531,7 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
                 const isSelected = selectedVoice.id === voice.id;
                 const isPlaying = playingVoiceId === voice.id;
                 const isLoading = previewLoadingId === voice.id;
+                const isVoiceLocked = isFreeTier && voice.tier === 'pro';
                 const displayName = (isMy ? voice.nameMy : voice.nameEn).split('·')[0].trim();
                 const voiceCode =
                   voice.tier === 'free'
@@ -2429,20 +2545,27 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
                     key={voice.id}
                     data-testid={`srt-voice-card-${voice.id}`}
                     className={`rounded-xl border px-3 py-2.5 flex items-center justify-between gap-2 transition-colors ${
-                      isSelected
-                        ? voice.tier === 'free'
-                          ? 'border-teal-500 bg-teal-500/10'
-                          : 'border-amber-500 bg-amber-500/10'
-                        : 'border-stone-200 dark:border-slate-800 bg-stone-50/70 dark:bg-[#0D1117] hover:border-stone-300 dark:hover:border-slate-700'
+                      isVoiceLocked
+                        ? 'border-stone-200/70 dark:border-slate-800/70 bg-stone-100/70 dark:bg-[#0D1117]/60 opacity-60'
+                        : isSelected
+                          ? voice.tier === 'free'
+                            ? 'border-teal-500 bg-teal-500/10'
+                            : 'border-amber-500 bg-amber-500/10'
+                          : 'border-stone-200 dark:border-slate-800 bg-stone-50/70 dark:bg-[#0D1117] hover:border-stone-300 dark:hover:border-slate-700'
                     }`}
                   >
                     <button
                       type="button"
+                      disabled={isVoiceLocked}
                       onClick={() => {
+                        if (isVoiceLocked) {
+                          playUiSound('blocked');
+                          return;
+                        }
                         playUiSound('select');
                         setSelectedVoiceId(voice.id);
                       }}
-                      className="flex-1 min-w-0 text-left cursor-pointer"
+                      className="flex-1 min-w-0 text-left cursor-pointer disabled:cursor-not-allowed"
                     >
                       <div className="flex items-center gap-1.5">
                         <span
@@ -2453,17 +2576,21 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
                         <span className="truncate text-xs font-bold text-stone-900 dark:text-white">
                           {displayName}
                         </span>
+                        {isVoiceLocked && (
+                          <Lock className="size-3 shrink-0 text-amber-500" />
+                        )}
                       </div>
                       <p className="mt-0.5 truncate font-mono text-[10px] text-stone-500 dark:text-slate-400">
-                        {voiceCode} · {voice.tone}
+                        {isVoiceLocked ? '🔒 Paid Pro' : `${voiceCode} · ${voice.tone}`}
                       </p>
                     </button>
 
                     <button
                       type="button"
+                      disabled={isVoiceLocked}
                       onClick={(e) => void handlePreviewVoice(e, voice)}
                       aria-label={`Preview ${displayName}`}
-                      className={`inline-flex size-8 shrink-0 items-center justify-center rounded-lg border transition-colors cursor-pointer ${
+                      className={`inline-flex size-8 shrink-0 items-center justify-center rounded-lg border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                         isPlaying
                           ? 'border-teal-500 bg-teal-600 text-white'
                           : 'border-stone-200 dark:border-slate-700 bg-white dark:bg-[#151C26] text-stone-700 dark:text-slate-200 hover:border-teal-500'
@@ -2473,6 +2600,8 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
                         <Loader2 className="size-3.5 animate-spin" />
                       ) : isPlaying ? (
                         <Square className="size-3 fill-current" />
+                      ) : isVoiceLocked ? (
+                        <Lock className="size-3.5 text-amber-500" />
                       ) : (
                         <Play className="size-3.5 fill-current" />
                       )}
@@ -2960,11 +3089,19 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
                       <div className="flex items-start gap-2 min-w-0">
                         <ImageIcon className="size-4 text-amber-500 shrink-0 mt-0.5" />
                         <div className="min-w-0 space-y-0.5">
-                          <p className="text-xs font-extrabold leading-snug text-stone-900 dark:text-white">
-                            {isMy
-                              ? '2. Video ရှေ့ဆုံး (0:00) Cover Thumbnail ထည့်မည်'
-                              : '2. Prepend Cover Thumbnail at 0:00'}
-                          </p>
+                          <div className="flex items-center gap-1.5">
+                            <p className="text-xs font-extrabold leading-snug text-stone-900 dark:text-white">
+                              {isMy
+                                ? '2. Video ရှေ့ဆုံး (0:00) Cover Thumbnail ထည့်မည်'
+                                : '2. Prepend Cover Thumbnail at 0:00'}
+                            </p>
+                            {isFreeTier && (
+                              <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-700 dark:text-amber-300 shrink-0">
+                                <Lock className="size-2.5" />
+                                Paid
+                              </span>
+                            )}
+                          </div>
                           <p className="text-[10px] leading-snug text-stone-500 dark:text-slate-400">
                             {isMy
                               ? 'ဗီဒီယိုစဖွင့်ချိန် 0:00 မှာ Cover ပုံထည့်ပြီးမှ အသံနဲ့ဗီဒီယို စတင်ပါမည်'
@@ -2976,10 +3113,15 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
                       <button
                         type="button"
                         role="switch"
-                        aria-checked={Boolean(editSettingsDraft.introThumbnail?.enabled)}
+                        aria-checked={!isFreeTier && Boolean(editSettingsDraft.introThumbnail?.enabled)}
                         aria-label="Enable 0:00 Cover Thumbnail"
                         data-testid="srt-post-render-thumb-switch"
+                        disabled={isFreeTier}
                         onClick={() => {
+                          if (isFreeTier) {
+                            playUiSound('blocked');
+                            return;
+                          }
                           playUiSound('select');
                           setEditSettingsDraft((prev) =>
                             applyPostRenderIntroThumbnail(prev, {
@@ -2988,15 +3130,15 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
                           );
                           setPostRenderUpdatedTag(null);
                         }}
-                        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border-2 border-transparent transition-colors cursor-pointer ${
-                          editSettingsDraft.introThumbnail?.enabled
+                        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border-2 border-transparent transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                          !isFreeTier && editSettingsDraft.introThumbnail?.enabled
                             ? 'bg-amber-500'
                             : 'bg-stone-300 dark:bg-slate-700'
                         }`}
                       >
                         <span
                           className={`pointer-events-none block size-4.5 rounded-full bg-white shadow-xs transition-transform ${
-                            editSettingsDraft.introThumbnail?.enabled
+                            !isFreeTier && editSettingsDraft.introThumbnail?.enabled
                               ? 'translate-x-5'
                               : 'translate-x-0.5'
                           }`}
@@ -3017,7 +3159,7 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
                     />
 
                     <div className="flex flex-wrap items-center gap-3">
-                      {editSettingsDraft.introThumbnail?.dataUrl ? (
+                      {!isFreeTier && editSettingsDraft.introThumbnail?.dataUrl ? (
                         <div className="relative h-14 w-24 shrink-0 overflow-hidden rounded-lg border border-amber-500/40 bg-black">
                           <img
                             src={editSettingsDraft.introThumbnail.dataUrl}
@@ -3038,20 +3180,24 @@ export const SrtPromptDubStudioPage: React.FC<SrtPromptDubStudioPageProps> = ({
                       <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[160px]">
                         <button
                           type="button"
-                          disabled={isRunning}
+                          disabled={isRunning || isFreeTier}
                           data-testid="srt-post-render-thumb-upload-btn"
                           onClick={() => postRenderThumbInputRef.current?.click()}
-                          className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 px-3 text-xs font-extrabold text-slate-950 transition-colors cursor-pointer disabled:opacity-50"
+                          className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 px-3 text-xs font-extrabold text-slate-950 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                         >
-                          <Upload className="size-3.5" />
+                          {isFreeTier ? <Lock className="size-3.5" /> : <Upload className="size-3.5" />}
                           <span>
-                            {editSettingsDraft.introThumbnail?.dataUrl
+                            {isFreeTier
                               ? isMy
-                                ? 'Thumbnail ပုံပြောင်းမည်'
-                                : 'Change Cover'
-                              : isMy
-                                ? 'Cover Thumbnail ပုံရွေးမည်'
-                                : 'Upload Cover Image'}
+                                ? 'Cover Thumbnail · Paid Only'
+                                : 'Cover Image (Paid)'
+                              : editSettingsDraft.introThumbnail?.dataUrl
+                                ? isMy
+                                  ? 'Thumbnail ပုံပြောင်းမည်'
+                                  : 'Change Cover'
+                                : isMy
+                                  ? 'Cover Thumbnail ပုံရွေးမည်'
+                                  : 'Upload Cover Image'}
                           </span>
                         </button>
 

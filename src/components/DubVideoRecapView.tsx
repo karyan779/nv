@@ -46,11 +46,17 @@ import {
 } from 'lucide-react';
 import {
   VOICE_OPTIONS,
+  FREE_DAILY_VIDEO_LIMIT,
+  FREE_MAX_DURATION_SEC,
   PRO_DUB_VIDEO_MAX_MINUTES,
+  formatVoiceLineProgressLabel,
   getClientAuthHeaders,
   getMaxGeminiApiKeysForTier,
   getUserGeminiKeysPayload,
   formatDuration,
+  isDurationAllowedForTier,
+  isVoiceAllowedInMode,
+  pickDubActiveJobOnReload,
   type UserPlanTier
 } from '../utils/recapEngine';
 import { DubVideoEditStudio } from './DubVideoEditStudio';
@@ -64,6 +70,7 @@ import {
   DUB_VIDEO_RECAP_DISPLAY_NAME,
   DEFAULT_DUB_EDIT_SETTINGS,
   DEFAULT_DUB_VOICE_CONFIG,
+  sanitizeDubEditSettingsForTier,
   type AssemblyAiKeyStatusPublic,
   type DubAiModelMode,
   type DubEditSettings,
@@ -121,6 +128,9 @@ interface DubVideoRecapViewProps {
   onNavigateToSettings: () => void;
   userTier?: UserPlanTier;
   isOwnerAdmin?: boolean;
+  freeRemaining?: number;
+  freeLimit?: number;
+  onFreeUsageConsumed?: (remaining?: number) => void;
   onNavigateToWallet?: () => void;
 }
 
@@ -196,8 +206,14 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
   onNavigateToSettings,
   userTier = 'pro-max',
   isOwnerAdmin = false,
+  freeRemaining,
+  freeLimit,
+  onFreeUsageConsumed,
   onNavigateToWallet
 }) => {
+  const isFreeTier = !isOwnerAdmin && userTier === 'free';
+  const effectiveFreeLimit = Math.max(1, freeLimit ?? FREE_DAILY_VIDEO_LIMIT);
+  const effectiveFreeRemaining = Math.max(0, freeRemaining ?? effectiveFreeLimit);
   const isProSevenMinCapped = !isOwnerAdmin && userTier === 'pro';
   const maxTierGeminiKeys = isOwnerAdmin ? 10 : getMaxGeminiApiKeysForTier(userTier);
   const getSettingsGeminiPayload = useCallback(() => {
@@ -283,6 +299,7 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
 
   // Download progress state
   const [mp4DownloadPct, setMp4DownloadPct] = useState<number>(0);
+  const [showSavedProjectsOnImport, setShowSavedProjectsOnImport] = useState<boolean>(false);
 
   useEffect(() => {
     return () => {
@@ -356,9 +373,14 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
         setStoryNotesDraft(job.storyNotes || '');
         setGlossaryDraft(job.characterGlossary || '');
         setTranscribeLang(job.sourceLanguage || 'auto');
-        setVoiceConfigDraft(job.voiceConfig || DEFAULT_DUB_VOICE_CONFIG);
+        const nextVoiceCfg = job.voiceConfig || DEFAULT_DUB_VOICE_CONFIG;
+        setVoiceConfigDraft(
+          isFreeTier && !isVoiceAllowedInMode(nextVoiceCfg.voiceId, true)
+            ? { ...nextVoiceCfg, voiceId: 'female', engine: 'edge_neural' }
+            : nextVoiceCfg
+        );
         const savedEdit = job.editSettings || ({} as Partial<DubEditSettings>);
-        setEditSettingsDraft({
+        const mergedEdit: DubEditSettings = {
           ...DEFAULT_DUB_EDIT_SETTINGS,
           ...savedEdit,
           blurBox: {
@@ -392,13 +414,27 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
             ...(DEFAULT_DUB_EDIT_SETTINGS.brandLogo || {}),
             ...(savedEdit.brandLogo || {})
           }
-        });
+        };
+        setEditSettingsDraft(
+          isFreeTier ? sanitizeDubEditSettingsForTier(mergedEdit, true) : mergedEdit
+        );
         setPromptPreview(job.lastGeneratedPrompt || '');
         setPromptVersionPreview(job.promptVersion || '');
       }
     },
-    [transcriptDirty, scriptDirty]
+    [transcriptDirty, scriptDirty, isFreeTier]
   );
+
+  useEffect(() => {
+    if (!isFreeTier) return;
+    setVoiceConfigDraft((prev) =>
+      isVoiceAllowedInMode(prev.voiceId, true) && prev.engine === 'edge_neural'
+        ? prev
+        : { ...prev, voiceId: isVoiceAllowedInMode(prev.voiceId, true) ? prev.voiceId : 'female', engine: 'edge_neural' }
+    );
+    setImportVoiceId((prev) => (isVoiceAllowedInMode(prev, true) ? prev : 'female'));
+    setEditSettingsDraft((prev) => sanitizeDubEditSettingsForTier(prev, true));
+  }, [isFreeTier]);
 
   const loadInitialData = useCallback(async () => {
     try {
@@ -414,15 +450,14 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
       }
       if (jobsRes.data?.ok && Array.isArray(jobsRes.data.jobs)) {
         setJobs(jobsRes.data.jobs);
-        if (jobsRes.data.jobs.length > 0) {
-          setActiveJob((prev) => {
-            if (prev) {
-              const updated = jobsRes.data.jobs.find((j: PublicDubJob) => j.jobId === prev.jobId);
-              return updated || jobsRes.data.jobs[0];
-            }
-            return jobsRes.data.jobs[0];
-          });
-        }
+        setActiveJob((prev) => {
+          if (prev) {
+            const updated = jobsRes.data.jobs.find((j: PublicDubJob) => j.jobId === prev.jobId);
+            return updated || null;
+          }
+          // On reload / initial open, only restore if a job is actively RUNNING; otherwise stay on fresh Import card
+          return pickDubActiveJobOnReload(jobsRes.data.jobs);
+        });
       }
     } catch {
       // Handled gracefully by apiFetch
@@ -462,6 +497,9 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
           const nextJob = data.job as PublicDubJob;
           setActiveJob(nextJob);
           setJobs((prev) => prev.map((j) => (j.jobId === nextJob.jobId ? nextJob : j)));
+          if (typeof nextJob.freeRemainingAfter === 'number') {
+            onFreeUsageConsumed?.(nextJob.freeRemainingAfter);
+          }
           if (nextJob.status !== 'RUNNING') {
             syncDraftsFromJob(nextJob, true);
           }
@@ -523,6 +561,33 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
       voiceId?: string;
     }
   ) => {
+    if (isFreeTier && effectiveFreeRemaining <= 0) {
+      playUiSound('blocked');
+      setStatusBanner({
+        kind: 'err',
+        text:
+          uiLang === 'my'
+            ? `ယနေ့ Free Mode ပမာဏ (${effectiveFreeLimit}/${effectiveFreeLimit} ပုဒ်) ပြည့်သွားပါပြီ။ ဆက်သုံးရန် PAID Plan ဝယ်ယူပါ။`
+            : `Daily Free Mode quota (${effectiveFreeLimit}/${effectiveFreeLimit}) reached. Upgrade for unlimited videos.`
+      });
+      return;
+    }
+    if (
+      isFreeTier &&
+      pendingImportMeta?.durationSec &&
+      !isDurationAllowedForTier(pendingImportMeta.durationSec, userTier, isOwnerAdmin, { isDubVideo: true })
+    ) {
+      playUiSound('blocked');
+      setStatusBanner({
+        kind: 'err',
+        text:
+          uiLang === 'my'
+            ? `Free Mode တွင် ဗီဒီယို 2:30 မိနစ် (150s) အထိသာ ရပါသည် (လက်ရှိ ${formatDuration(pendingImportMeta.durationSec)})။`
+            : `Free Mode supports videos up to 2:30 (${FREE_MAX_DURATION_SEC}s). Selected video is ${formatDuration(pendingImportMeta.durationSec)}.`
+      });
+      return;
+    }
+
     setBusyAction('import');
     setUploadPct(5);
     setStatusBanner({ kind: 'info', text: `Uploading "${file.name}" and inspecting media...` });
@@ -532,7 +597,9 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
       typeof opts?.betterAutoMode === 'boolean' ? opts.betterAutoMode : betterAutoModeDraft;
     const chosenAutoCut =
       typeof opts?.autoCutRecap === 'boolean' ? opts.autoCutRecap : autoCutRecapDraft;
-    const chosenVoiceId = opts?.voiceId || importVoiceId || 'female';
+    const rawVoiceId = opts?.voiceId || importVoiceId || 'female';
+    const chosenVoiceId =
+      isFreeTier && !isVoiceAllowedInMode(rawVoiceId, true) ? 'female' : rawVoiceId;
     const chosenName = (opts?.projectName ?? projectNameInput).trim() || undefined;
 
     try {
@@ -545,7 +612,7 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
           }
         },
         'recap',
-        true
+        !isFreeTier
       );
       setUploadPct(95);
       setStatusBanner({ kind: 'info', text: 'Inspecting video & creating project...' });
@@ -640,10 +707,28 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
     opts?: { navigateToHub?: boolean; saveEditsFirst?: boolean }
   ) => {
     if (!activeJob) return;
+    if (isFreeTier && effectiveFreeRemaining <= 0 && !activeJob.freeUsageRecorded) {
+      playUiSound('blocked');
+      setStatusBanner({
+        kind: 'err',
+        text:
+          uiLang === 'my'
+            ? `ယနေ့ Free Mode ပမာဏ (${effectiveFreeLimit}/${effectiveFreeLimit} ပုဒ်) ပြည့်သွားပါပြီ။`
+            : `Daily Free Mode quota (${effectiveFreeLimit}/${effectiveFreeLimit}) reached.`
+      });
+      return;
+    }
+    const safeVoice =
+      isFreeTier && !isVoiceAllowedInMode(voiceConfigDraft.voiceId, true)
+        ? { ...voiceConfigDraft, voiceId: 'female', engine: 'edge_neural' as const }
+        : voiceConfigDraft;
+    const safeEdit = isFreeTier
+      ? sanitizeDubEditSettingsForTier(editSettingsDraft, true)
+      : editSettingsDraft;
     setBusyAction('auto-run');
     try {
       if (opts?.saveEditsFirst) {
-        await patchJobSettings({ editSettings: editSettingsDraft }, true);
+        await patchJobSettings({ editSettings: safeEdit, voiceConfig: safeVoice }, true);
       }
       const { settingsGeminiKey, settingsGeminiKeys } = getSettingsGeminiPayload();
       const targetStyle = overrideStyle || activeJob.scriptStyle || 'retell';
@@ -654,8 +739,8 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             scriptStyle: targetStyle,
-            voiceConfig: voiceConfigDraft,
-            editSettings: editSettingsDraft,
+            voiceConfig: safeVoice,
+            editSettings: safeEdit,
             settingsGeminiKey,
             settingsGeminiKeys,
             languageCode: transcribeLang || activeJob.sourceLanguage || 'auto'
@@ -669,6 +754,9 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
       if (data.job) {
         setActiveJob(data.job);
         setJobs((prev) => prev.map((j) => (j.jobId === data.job.jobId ? data.job : j)));
+        if (typeof data.job.freeRemainingAfter === 'number') {
+          onFreeUsageConsumed?.(data.job.freeRemainingAfter);
+        }
       }
       if (opts?.navigateToHub) {
         setActiveScreen('hub');
@@ -1208,9 +1296,24 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
   // ---- Step 4: Burmese Voice Generation & Timeline Alignment ----
   const handleGenerateVoices = async (onlySegmentIds?: number[]) => {
     if (!activeJob) return;
+    if (isFreeTier && effectiveFreeRemaining <= 0 && !activeJob.freeUsageRecorded) {
+      playUiSound('blocked');
+      setStatusBanner({
+        kind: 'err',
+        text:
+          uiLang === 'my'
+            ? `ယနေ့ Free Mode ပမာဏ (${effectiveFreeLimit}/${effectiveFreeLimit} ပုဒ်) ပြည့်သွားပါပြီ။`
+            : `Daily Free Mode quota (${effectiveFreeLimit}/${effectiveFreeLimit}) reached.`
+      });
+      return;
+    }
+    const safeVoice =
+      isFreeTier && !isVoiceAllowedInMode(voiceConfigDraft.voiceId, true)
+        ? { ...voiceConfigDraft, voiceId: 'female', engine: 'edge_neural' as const }
+        : voiceConfigDraft;
     setBusyAction('voice-generate');
     try {
-      await patchJobSettings({ voiceConfig: voiceConfigDraft }, true);
+      await patchJobSettings({ voiceConfig: safeVoice }, true);
       const { settingsGeminiKey, settingsGeminiKeys } = getSettingsGeminiPayload();
       const { res, data } = await apiFetch(
         `/api/dub-video-recap/jobs/${encodeURIComponent(activeJob.jobId)}/voice/generate`,
@@ -1227,6 +1330,9 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
       );
       if (!res.ok || !data.ok) throw new Error(data.error || 'Voice generation failed to start.');
       setActiveJob(data.job);
+      if (typeof data.job?.freeRemainingAfter === 'number') {
+        onFreeUsageConsumed?.(data.job.freeRemainingAfter);
+      }
       setStatusBanner({
         kind: 'info',
         text: onlySegmentIds
@@ -1245,9 +1351,23 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
 
   const handleStartRender = async (retryFailedPartsOnly = false) => {
     if (!activeJob) return;
+    if (isFreeTier && effectiveFreeRemaining <= 0 && !activeJob.freeUsageRecorded) {
+      playUiSound('blocked');
+      setStatusBanner({
+        kind: 'err',
+        text:
+          uiLang === 'my'
+            ? `ယနေ့ Free Mode ပမာဏ (${effectiveFreeLimit}/${effectiveFreeLimit} ပုဒ်) ပြည့်သွားပါပြီ။`
+            : `Daily Free Mode quota (${effectiveFreeLimit}/${effectiveFreeLimit}) reached.`
+      });
+      return;
+    }
+    const safeEdit = isFreeTier
+      ? sanitizeDubEditSettingsForTier(editSettingsDraft, true)
+      : editSettingsDraft;
     setBusyAction('render');
     try {
-      await patchJobSettings({ editSettings: editSettingsDraft }, true);
+      await patchJobSettings({ editSettings: safeEdit }, true);
       const { res, data } = await apiFetch(
         `/api/dub-video-recap/jobs/${encodeURIComponent(activeJob.jobId)}/render`,
         {
@@ -1258,6 +1378,9 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
       );
       if (!res.ok || !data.ok) throw new Error(data.error || 'Failed to start video render.');
       setActiveJob(data.job);
+      if (typeof data.job?.freeRemainingAfter === 'number') {
+        onFreeUsageConsumed?.(data.job.freeRemainingAfter);
+      }
       setStatusBanner({ kind: 'info', text: 'Rendering final MP4 + SRT + VTT in background...' });
     } catch (err) {
       playUiSound('blocked');
@@ -1287,21 +1410,23 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
     if (!activeJob?.outputMp4Url && !activeJob?.r2OutputUrl) return;
     setMp4DownloadPct(5);
     const desiredName = stripExtension(activeJob.sourceVideoName) + '_dub_recap';
-    try {
-      const { res, data } = await apiFetch(
-        `/api/dub-video-recap/jobs/${encodeURIComponent(activeJob.jobId)}/export/mp4/download-url?name=${encodeURIComponent(desiredName)}`,
-        { method: 'GET', cache: 'no-store' }
-      );
-      if (res.ok && data?.ok && data.storage === 'r2' && typeof data.url === 'string' && /^https?:\/\//i.test(data.url)) {
-        setMp4DownloadPct(100);
-        playUiSound('success');
-        setStatusBanner({ kind: 'ok', text: 'Cloudflare R2 MP4 download started!' });
-        window.location.assign(data.url);
-        setTimeout(() => setMp4DownloadPct(0), 1500);
-        return;
+    if (!isFreeTier) {
+      try {
+        const { res, data } = await apiFetch(
+          `/api/dub-video-recap/jobs/${encodeURIComponent(activeJob.jobId)}/export/mp4/download-url?name=${encodeURIComponent(desiredName)}`,
+          { method: 'GET', cache: 'no-store' }
+        );
+        if (res.ok && data?.ok && data.storage === 'r2' && typeof data.url === 'string' && /^https?:\/\//i.test(data.url)) {
+          setMp4DownloadPct(100);
+          playUiSound('success');
+          setStatusBanner({ kind: 'ok', text: 'Cloudflare R2 MP4 download started!' });
+          window.location.assign(data.url);
+          setTimeout(() => setMp4DownloadPct(0), 1500);
+          return;
+        }
+      } catch {
+        // Fall back to local verified MP4 download below
       }
-    } catch {
-      // Fall back to local verified MP4 download below
     }
 
     const fallbackUrl = activeJob.outputMp4Url || activeJob.r2OutputUrl || '';
@@ -1597,44 +1722,59 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
   const renderImportProjectCard = () => {
     const selectedImportVoiceMeta =
       VOICE_OPTIONS.find((v) => v.id === importVoiceId) || VOICE_OPTIONS[1] || VOICE_OPTIONS[0];
+    const pendingExceedsFreeLimit =
+      isFreeTier &&
+      Boolean(pendingImportMeta?.durationSec && pendingImportMeta.durationSec > FREE_MAX_DURATION_SEC + 2);
     const pendingExceedsProSevenMin =
       isProSevenMinCapped &&
       Boolean(pendingImportMeta?.durationSec && pendingImportMeta.durationSec > PRO_DUB_VIDEO_MAX_MINUTES * 60 + 2);
+    const pendingExceedsTierLimit = pendingExceedsFreeLimit || pendingExceedsProSevenMin;
+    const freeQuotaExhausted = isFreeTier && effectiveFreeRemaining <= 0;
 
     return (
       <div className="space-y-4 max-w-xl mx-auto">
-        {/* Tier Duration Limit Banner: Pro (7m Max) vs Pro Max (Full Video စဆုံး) */}
+        {/* Tier Duration Limit Banner: Free (5/day · 2:30m) vs Pro (7m Max) vs Pro Max (Full Video) */}
         <div
           data-testid="dub-plan-duration-banner"
           className={`rounded-2xl border px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs ${
-            isProSevenMinCapped
+            isFreeTier || isProSevenMinCapped
               ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
               : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
           }`}
         >
           <div className="flex items-center gap-2 min-w-0">
-            {isProSevenMinCapped ? (
+            {isFreeTier || isProSevenMinCapped ? (
               <Lock className="size-4 shrink-0 text-amber-500" />
             ) : (
               <Crown className="size-4 shrink-0 text-emerald-500" />
             )}
             <span className="font-semibold leading-snug">
-              {isProSevenMinCapped
+              {isFreeTier
                 ? uiLang === 'my'
-                  ? `Pro Plan: ${PRO_DUB_VIDEO_MAX_MINUTES} မိနစ်ထိသာ ပြုလုပ်နိုင်သည် · Video စဆုံးလုပ်ရန် Pro Max (45,000 MMK) သို့ Upgrade လုပ်ပါ`
-                  : `Pro Plan: Up to ${PRO_DUB_VIDEO_MAX_MINUTES} minutes max · Upgrade to Pro Max (45,000 MMK) for Full Video`
-                : uiLang === 'my'
-                  ? 'Pro Max Unlocked: Video စဆုံး (Unlimited) Dub & Auto Recap ပြုလုပ်နိုင်ပါသည်'
-                  : 'Pro Max Unlocked: Full Video (Unlimited) Dub & Auto Recap'}
+                  ? `Free Mode: တစ်ရက် ${effectiveFreeLimit} ပုဒ် (${effectiveFreeRemaining} ကျန်) · 2:30 မိနစ်ထိ · Paid Tools Lock`
+                  : `Free Mode: ${effectiveFreeRemaining}/${effectiveFreeLimit} left today · Max 2:30m · Paid tools locked`
+                : isProSevenMinCapped
+                  ? uiLang === 'my'
+                    ? `Pro Plan: ${PRO_DUB_VIDEO_MAX_MINUTES} မိနစ်ထိသာ ပြုလုပ်နိုင်သည် · Video စဆုံးလုပ်ရန် Pro Max (45,000 MMK) သို့ Upgrade လုပ်ပါ`
+                    : `Pro Plan: Up to ${PRO_DUB_VIDEO_MAX_MINUTES} minutes max · Upgrade to Pro Max (45,000 MMK) for Full Video`
+                  : uiLang === 'my'
+                    ? 'Pro Max Unlocked: Video စဆုံး (Unlimited) Dub & Auto Recap ပြုလုပ်နိုင်ပါသည်'
+                    : 'Pro Max Unlocked: Full Video (Unlimited) Dub & Auto Recap'}
             </span>
           </div>
-          {isProSevenMinCapped && onNavigateToWallet && (
+          {(isFreeTier || isProSevenMinCapped) && onNavigateToWallet && (
             <button
               type="button"
               onClick={onNavigateToWallet}
               className="shrink-0 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 px-2.5 py-1 text-[11px] font-extrabold cursor-pointer"
             >
-              {uiLang === 'my' ? 'Pro Max (45k)' : 'Upgrade Pro Max'}
+              {isFreeTier
+                ? uiLang === 'my'
+                  ? 'Paid Mode ဝယ်မည်'
+                  : 'Upgrade Paid'
+                : uiLang === 'my'
+                  ? 'Pro Max (45k)'
+                  : 'Upgrade Pro Max'}
             </button>
           )}
         </div>
@@ -1715,36 +1855,45 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
                   : 'Select Video'}
           </p>
           <p className="mt-1 text-xs font-medium text-stone-500 dark:text-slate-400">
-            MP4, MOV, MKV {isProSevenMinCapped ? `· Max ${PRO_DUB_VIDEO_MAX_MINUTES}:00 (Pro Plan)` : '· Full Video (Pro Max)'}
+            MP4, MOV, MKV{' '}
+            {isFreeTier
+              ? `· Max 2:30m · ${effectiveFreeRemaining}/${effectiveFreeLimit} left today`
+              : isProSevenMinCapped
+                ? `· Max ${PRO_DUB_VIDEO_MAX_MINUTES}:00 (Pro Plan)`
+                : '· Full Video (Pro Max)'}
           </p>
         </button>
 
         {/* Waiting / Ready Video Details Pill Card (Exact Screenshot Match) */}
         <div
           className={`rounded-2xl border px-4 py-3.5 flex items-center gap-3 ${
-            pendingExceedsProSevenMin
+            pendingExceedsTierLimit
               ? 'border-red-500/45 bg-red-500/10'
               : 'border-stone-200/90 dark:border-slate-800/90 bg-white dark:bg-[#111720]'
           }`}
         >
           <span
             className={`shrink-0 rounded-full px-3 py-1 text-xs font-bold ${
-              pendingExceedsProSevenMin
+              pendingExceedsTierLimit
                 ? 'bg-red-500/20 text-red-700 dark:text-red-300'
                 : pendingImportFile
                   ? 'bg-teal-500/15 text-teal-700 dark:text-teal-300'
                   : 'bg-stone-100 dark:bg-[#1B2230] text-stone-500 dark:text-slate-400'
             }`}
           >
-            {pendingExceedsProSevenMin
+            {pendingExceedsFreeLimit
               ? uiLang === 'my'
-                ? '7m Lock'
-                : 'Over 7m'
-              : pendingImportFile
+                ? '2:30m Lock'
+                : 'Over 2:30m'
+              : pendingExceedsProSevenMin
                 ? uiLang === 'my'
-                  ? 'အသင့်ဖြစ်ပြီ'
-                  : 'Ready'
-                : 'Waiting'}
+                  ? '7m Lock'
+                  : 'Over 7m'
+                : pendingImportFile
+                  ? uiLang === 'my'
+                    ? 'အသင့်ဖြစ်ပြီ'
+                    : 'Ready'
+                  : 'Waiting'}
           </span>
           <div className="min-w-0 flex-1 text-xs text-stone-600 dark:text-slate-300 truncate">
             {pendingImportFile ? (
@@ -1765,14 +1914,18 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
           </div>
         </div>
 
-        {pendingExceedsProSevenMin && (
+        {pendingExceedsTierLimit && (
           <div className="rounded-2xl border border-red-500/35 bg-red-500/10 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-red-700 dark:text-red-300">
             <div className="flex items-start gap-2">
               <AlertTriangle className="size-4 shrink-0 mt-0.5 text-red-500" />
               <p className="leading-relaxed">
-                {uiLang === 'my'
-                  ? `ရွေးထားသောဗီဒီယိုသည် ${PRO_DUB_VIDEO_MAX_MINUTES} မိနစ်ကျော်နေပါသည် (${formatDuration(pendingImportMeta?.durationSec || 0)})။ Pro Plan တွင် 7 မိနစ်အထိသာ ရပြီး Video စဆုံးလုပ်ရန် Pro Max (45,000 MMK) သို့ Upgrade လုပ်ပါ။`
-                  : `Selected video (${formatDuration(pendingImportMeta?.durationSec || 0)}) exceeds the ${PRO_DUB_VIDEO_MAX_MINUTES}-minute Pro Plan limit. Upgrade to Pro Max (45,000 MMK) for Full Video.`}
+                {pendingExceedsFreeLimit
+                  ? uiLang === 'my'
+                    ? `Free Mode တွင် ဗီဒီယို 2:30 မိနစ် (150s) အထိသာ ရပါသည် (လက်ရှိ ${formatDuration(pendingImportMeta?.durationSec || 0)})။ Paid Mode သို့ Upgrade လုပ်ပါ။`
+                    : `Selected video (${formatDuration(pendingImportMeta?.durationSec || 0)}) exceeds the 2:30 (150s) Free Mode limit. Upgrade to a Paid Plan.`
+                  : uiLang === 'my'
+                    ? `ရွေးထားသောဗီဒီယိုသည် ${PRO_DUB_VIDEO_MAX_MINUTES} မိနစ်ကျော်နေပါသည် (${formatDuration(pendingImportMeta?.durationSec || 0)})။ Pro Plan တွင် 7 မိနစ်အထိသာ ရပြီး Video စဆုံးလုပ်ရန် Pro Max (45,000 MMK) သို့ Upgrade လုပ်ပါ။`
+                    : `Selected video (${formatDuration(pendingImportMeta?.durationSec || 0)}) exceeds the ${PRO_DUB_VIDEO_MAX_MINUTES}-minute Pro Plan limit. Upgrade to Pro Max (45,000 MMK) for Full Video.`}
               </p>
             </div>
             {onNavigateToWallet && (
@@ -1781,7 +1934,13 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
                 onClick={onNavigateToWallet}
                 className="shrink-0 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 px-3 py-2 text-xs font-extrabold cursor-pointer"
               >
-                {uiLang === 'my' ? 'Pro Max ဝယ်မည် (45,000 MMK)' : 'Upgrade to Pro Max'}
+                {pendingExceedsFreeLimit
+                  ? uiLang === 'my'
+                    ? 'Paid Plan ဝယ်မည်'
+                    : 'Upgrade Paid'
+                  : uiLang === 'my'
+                    ? 'Pro Max ဝယ်မည် (45,000 MMK)'
+                    : 'Upgrade to Pro Max'}
               </button>
             )}
           </div>
@@ -1881,6 +2040,8 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
                 uiLang={uiLang}
                 selectedVoiceId={selectedImportVoiceMeta.id}
                 onSelectVoice={(voice) => setImportVoiceId(voice.id)}
+                isFreeTier={isFreeTier}
+                onUpgradeClick={onNavigateToWallet}
                 compact
               />
             </div>
@@ -1931,10 +2092,10 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
         {/* Create Project CTA (Exact Screenshot Match) */}
         <button
           type="button"
-          disabled={!pendingImportFile || busyAction === 'import' || pendingExceedsProSevenMin}
+          disabled={!pendingImportFile || busyAction === 'import' || pendingExceedsTierLimit || freeQuotaExhausted}
           data-testid="dub-create-project-btn"
           onClick={() => {
-            if (pendingExceedsProSevenMin) {
+            if (pendingExceedsTierLimit || freeQuotaExhausted) {
               playUiSound('blocked');
               if (onNavigateToWallet) onNavigateToWallet();
               return;
@@ -1952,7 +2113,7 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
             });
           }}
           className={`w-full h-12 rounded-2xl text-sm font-extrabold transition-all flex items-center justify-center gap-2 ${
-            pendingImportFile && busyAction !== 'import' && !pendingExceedsProSevenMin
+            pendingImportFile && busyAction !== 'import' && !pendingExceedsTierLimit && !freeQuotaExhausted
               ? 'bg-gradient-to-r from-amber-500 to-orange-500 hover:brightness-105 text-slate-950 shadow-sm cursor-pointer active:scale-[0.99]'
               : 'bg-stone-200 dark:bg-[#1A202C] text-stone-400 dark:text-slate-500 cursor-not-allowed'
           }`}
@@ -1961,6 +2122,24 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
             <>
               <Loader2 className="size-4.5 animate-spin" />
               <span>Uploading & Inspecting ({uploadPct}%)...</span>
+            </>
+          ) : freeQuotaExhausted ? (
+            <>
+              <Lock className="size-4" />
+              <span>
+                {uiLang === 'my'
+                  ? `ယနေ့ Free Mode (${effectiveFreeLimit}/${effectiveFreeLimit}) ပြည့်ပါပြီ`
+                  : `Daily Free Limit Reached (0/${effectiveFreeLimit})`}
+              </span>
+            </>
+          ) : pendingExceedsFreeLimit ? (
+            <>
+              <Lock className="size-4" />
+              <span>
+                {uiLang === 'my'
+                  ? '2:30 မိနစ်အထက် Lock (Paid Mode လိုအပ်ပါသည်)'
+                  : 'Locked (>2:30m requires Paid Plan)'}
+              </span>
             </>
           ) : pendingExceedsProSevenMin ? (
             <>
@@ -2193,6 +2372,9 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
           uiLang={uiLang}
           userTier={userTier}
           isOwnerAdmin={isOwnerAdmin}
+          freeRemaining={effectiveFreeRemaining}
+          freeLimit={effectiveFreeLimit}
+          onFreeUsageConsumed={onFreeUsageConsumed}
           onBack={() => setActiveScreen(activeJob ? 'hub' : 'import')}
           onNavigateToWallet={onNavigateToWallet}
           onJobCreatedOrUpdated={(updatedJob) => {
@@ -2654,9 +2836,15 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
                         <span className="flex items-center gap-2 min-w-0">
                           <Loader2 className="size-4 shrink-0 animate-spin" />
                           <span className="truncate">
-                            {uiLang === 'my'
-                              ? `Auto Recap လုပ်နေသည်... (${activeJob.progress}%)`
-                              : `Processing Auto Pipeline... (${activeJob.progress}%)`}
+                            {activeJob.currentStage === 'voice'
+                              ? formatVoiceLineProgressLabel(
+                                  activeJob.voiceDoneCount || 0,
+                                  activeJob.voiceTotalCount || 0,
+                                  uiLang
+                                )
+                              : uiLang === 'my'
+                                ? `Auto Recap လုပ်နေသည်... (${activeJob.progress}%)`
+                                : `Processing Auto Pipeline... (${activeJob.progress}%)`}
                           </span>
                         </span>
                         <button
@@ -2975,9 +3163,15 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
                               Voice Over
                             </p>
                             <span className="rounded-md bg-amber-500/12 px-2 py-0.5 text-[11px] font-bold text-amber-700 dark:text-amber-400 tabular-nums">
-                              {(activeJob.voiceClips?.length || 0) > 0
-                                ? `${activeJob.voiceClips.length} clips`
-                                : `${availableVoices.length} voices`}
+                              {step4Status === 'running'
+                                ? formatVoiceLineProgressLabel(
+                                    activeJob.voiceDoneCount || 0,
+                                    activeJob.voiceTotalCount || 0,
+                                    uiLang
+                                  )
+                                : (activeJob.voiceClips?.length || 0) > 0
+                                  ? `${activeJob.voiceClips.length} clips`
+                                  : `${availableVoices.length} voices`}
                             </span>
                           </div>
                         </div>
@@ -3183,6 +3377,8 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
 
             <DubVideoEditStudio
               uiLang={uiLang}
+              isFreeTier={isFreeTier}
+              onUpgradeClick={onNavigateToWallet}
               videoFileUrl={effectiveSourceVideoUrl || null}
               voiceoverAudioUrl={activeJob.masterNarrationUrl || null}
               videoDurationSec={Math.max(1, Math.round((activeJob.inspection?.durationMs || 60000) / 1000))}
@@ -3256,49 +3452,65 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
 
             {jobs.length > 0 && (
               <div className="rounded-2xl border border-stone-200/90 dark:border-slate-800/90 bg-white dark:bg-[#111720] p-4 sm:p-5 space-y-3">
-                <h3 className="text-sm font-bold text-stone-900 dark:text-white">
-                  Saved Projects ({jobs.length})
-                </h3>
-                <div className="space-y-2">
-                  {jobs.map((j) => {
-                    const selected = activeJob?.jobId === j.jobId;
-                    return (
-                      <div
-                        key={j.jobId}
-                        className={`flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
-                          selected
-                            ? 'border-amber-500/50 bg-amber-500/10'
-                            : 'border-stone-200/80 dark:border-slate-800 bg-stone-50 dark:bg-[#151C26]'
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setActiveJob(j);
-                            setActiveScreen('hub');
-                          }}
-                          className="min-w-0 flex-1 text-left cursor-pointer"
+                <button
+                  type="button"
+                  data-testid="dub-toggle-saved-projects-btn"
+                  onClick={() => setShowSavedProjectsOnImport((v) => !v)}
+                  className="flex w-full items-center justify-between text-left cursor-pointer"
+                >
+                  <span className="text-sm font-bold text-stone-900 dark:text-white">
+                    {uiLang === 'my'
+                      ? `ယခင် Project ဟောင်းများ (${jobs.length})`
+                      : `Saved Projects (${jobs.length})`}
+                  </span>
+                  <ChevronDown
+                    className={`size-4 text-stone-400 transition-transform ${
+                      showSavedProjectsOnImport ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+                {showSavedProjectsOnImport && (
+                  <div className="space-y-2 pt-1">
+                    {jobs.map((j) => {
+                      const selected = activeJob?.jobId === j.jobId;
+                      return (
+                        <div
+                          key={j.jobId}
+                          className={`flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+                            selected
+                              ? 'border-amber-500/50 bg-amber-500/10'
+                              : 'border-stone-200/80 dark:border-slate-800 bg-stone-50 dark:bg-[#151C26]'
+                          }`}
                         >
-                          <p className="truncate font-bold text-stone-900 dark:text-white">
-                            {stripExtension(j.sourceVideoName)}
-                          </p>
-                          <p className="text-[11px] text-stone-500 dark:text-slate-400 font-mono tabular-nums">
-                            {j.inspection ? formatClockBadge(j.inspection.durationMs) : '--:--'} ·{' '}
-                            {j.status} · {j.progress}%
-                          </p>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteJob(j.jobId)}
-                          className="flex size-9 items-center justify-center rounded-lg text-stone-400 hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
-                          title="Delete project"
-                        >
-                          <Trash2 className="size-4" />
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveJob(j);
+                              setActiveScreen('hub');
+                            }}
+                            className="min-w-0 flex-1 text-left cursor-pointer"
+                          >
+                            <p className="truncate font-bold text-stone-900 dark:text-white">
+                              {stripExtension(j.sourceVideoName)}
+                            </p>
+                            <p className="text-[11px] text-stone-500 dark:text-slate-400 font-mono tabular-nums">
+                              {j.inspection ? formatClockBadge(j.inspection.durationMs) : '--:--'} ·{' '}
+                              {j.status} · {j.progress}%
+                            </p>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteJob(j.jobId)}
+                            className="flex size-9 items-center justify-center rounded-lg text-stone-400 hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
+                            title="Delete project"
+                          >
+                            <Trash2 className="size-4" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -4274,6 +4486,8 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
               {/* Full 20-Voice Paid Mod Studio Selector (12 Free AI Voices + 8 Paid/Pro AI Voices with Live Preview) */}
               <DubVoiceSelectorPanel
                 uiLang={uiLang}
+                isFreeTier={isFreeTier}
+                onUpgradeClick={onNavigateToWallet}
                 selectedVoiceId={voiceConfigDraft.voiceId}
                 disabled={isJobRunning}
                 onSelectVoice={(voice) =>
@@ -4357,7 +4571,11 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
                 )}
                 <span>
                   {activeJob.currentStage === 'voice' && isJobRunning
-                    ? `Generating Voices (${activeJob.progress}%)...`
+                    ? formatVoiceLineProgressLabel(
+                        activeJob.voiceDoneCount || 0,
+                        activeJob.voiceTotalCount || 0,
+                        uiLang
+                      )
                     : 'Generate & Align Voices'}
                 </span>
               </button>
@@ -4494,6 +4712,8 @@ export const DubVideoRecapView: React.FC<DubVideoRecapViewProps> = ({
             {/* Full Paid Mod Live Preview & Video Edit Studio */}
             <DubVideoEditStudio
               uiLang={uiLang}
+              isFreeTier={isFreeTier}
+              onUpgradeClick={onNavigateToWallet}
               videoFileUrl={effectiveSourceVideoUrl || null}
               voiceoverAudioUrl={activeJob.masterNarrationUrl || null}
               videoDurationSec={Math.max(1, Math.round((activeJob.inspection?.durationMs || 60000) / 1000))}

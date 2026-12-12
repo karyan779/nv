@@ -75,7 +75,11 @@ import {
   resolveEffectiveVideoDurationSec,
   parseAndNormalizeVideoSourceUrl,
   sanitizeRecapProgressMessage,
+  sanitizeRecapEffectsForTier,
+  sanitizeDeepRecapEditConfigForTier,
+  getStudioSettingsTabs,
   getClientAuthHeaders,
+  type StudioSettingsSectionId,
   type RecapMode,
   type TranslateAudioMode,
   type VoiceGender,
@@ -126,7 +130,12 @@ interface FreeRecapStudioProps {
   onSaveJob: (
     job: RecapJobRecord,
     creditCostUsed?: number,
-    serverDeductedInfo?: { serverDeducted?: boolean; remainingCredits?: number }
+    serverDeductedInfo?: {
+      serverDeducted?: boolean;
+      remainingCredits?: number;
+      isFreeMode?: boolean;
+      freeRemaining?: number;
+    }
   ) => void;
   onDeleteJob: (jobId: string) => void;
   freeRemaining?: number;
@@ -355,8 +364,6 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
   const effectivePaidMode = Boolean(isPaidMode || proCredits > 0 || isOwnerAdmin);
   const t = UI_TRANSLATIONS[uiLang];
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const modeSwipeStartXRef = useRef<number | null>(null);
-  const modeJustSwipedRef = useRef<boolean>(false);
 
   // User Payment Tracker on Home Screen
   const [userPayments, setUserPayments] = useState<
@@ -472,14 +479,20 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
   const [aspectRatio, setAspectRatio] = useState<AspectRatioMode>('original');
   const [targetLanguage, setTargetLanguage] = useState<TargetLanguageCode>('my');
 
+  useEffect(() => {
+    if (isFreeTier && targetLanguage !== 'my') {
+      setTargetLanguage('my');
+    }
+  }, [isFreeTier, targetLanguage]);
+
   // Limit & Credit Alert Dialog state (matching AlertDialogs in submit_form_only.js)
   const [limitModalType, setLimitModalType] = useState<
     'daily_limit' | 'duration_limit' | 'insufficient_credits' | null
   >(null);
 
-  // Blur Watermark State ("off" | "auto" | "frosted" | "simple")
+  // Blur Watermark State ("off" | "auto" | "frosted" | "simple") — Paid Edit Only
   const [blurMode, setBlurMode] = useState<BlurDropdownMode>('off');
-  const blurEnabled = blurMode !== 'off';
+  const blurEnabled = !isFreeTier && blurMode !== 'off';
   const blurStyle: BlurStyleMode = blurMode === 'simple' ? 'simple' : 'frosted';
   const [blurRegions, setBlurRegions] = useState<BlurRegion[]>([]);
 
@@ -544,6 +557,9 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
       ...prev,
       subtitleLanguage: nextSubLang
     }));
+    if (captionsOnlyDedicated) {
+      setTargetLanguage(nextSubLang);
+    }
     if (cues.length === 0) return;
 
     const reqSeq = ++subtitleTranslateSeqRef.current;
@@ -609,42 +625,26 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
   const [isBrandCardOpen, setIsBrandCardOpen] = useState<boolean>(false);
   const logoFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Strip Credit-Mode-Only overlays (Watermark Text, Brand Logo, Timed Blur, Timed Add Text) when in Free Mode
-  const effectiveEditConfig: DeepRecapEditConfig = isFreeTier
-    ? {
-        ...editConfig,
-        watermarkText: { ...editConfig.watermarkText, enabled: false },
-        brandLogo: { ...editConfig.brandLogo, enabled: false },
-        timedBlurs: [],
-        timedTexts: []
-      }
-    : editConfig;
+  // Clamp Paid Edit tools & Copyright Effects when in Free Mode (`isFreeTier === true`)
+  const effectiveEditConfig: DeepRecapEditConfig = sanitizeDeepRecapEditConfigForTier(
+    editConfig,
+    isFreeTier
+  );
 
-  const effectiveEffects: AntiCopyrightEffects = isFreeTier
-    ? {
-        ...effects,
-        outputHD: false,
-        zoom: false,
-        colorShiftPreset: resolveAllowedColorShiftPresetId(effects.colorShiftPreset, false)
-      }
-    : {
-        ...effects,
-        colorShiftPreset: resolveAllowedColorShiftPresetId(effects.colorShiftPreset, false)
-      };
+  const effectiveEffects: AntiCopyrightEffects = sanitizeRecapEffectsForTier(
+    effects,
+    isFreeTier
+  );
 
   const [colorShiftLockNotice, setColorShiftLockNotice] = useState<string | null>(null);
 
-  // Sync Free Tier vs Pro Credit Tier effect defaults, Voice, Subtitle Language & Font restrictions when switching routes
+  // Sync Free Tier vs Pro Credit Tier effect defaults, Voice, Subtitle Language & Font restrictions
   useEffect(() => {
     const modeChanged = prevFreeTierRef.current !== isFreeTier;
     prevFreeTierRef.current = isFreeTier;
     if (isFreeTier) {
-      setEffects((prev) => ({
-        ...prev,
-        outputHD: false,
-        zoom: false,
-        colorShiftPreset: resolveAllowedColorShiftPresetId(prev.colorShiftPreset, false)
-      }));
+      setIsOverlayEditMode(false);
+      setEffects((prev) => sanitizeRecapEffectsForTier(prev, true));
       setSubtitleConfig((prev) => {
         const clampedLang = resolveAllowedSubtitleLanguage(prev.subtitleLanguage, true);
         const clampedFont = resolveAllowedBurmeseFontStyle(prev.fontStyle, true);
@@ -659,7 +659,7 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
         setVoiceGender('male');
       }
     } else if (modeChanged) {
-      // Entering Credit Mode: ONLY FHD 1080p is auto-enabled; all optional edit toggles stay OFF
+      // Entering Paid Mode: ONLY FHD 1080p is auto-enabled; all optional edit toggles stay OFF
       setEffects(getDefaultAntiCopyrightEffects(false));
       setColorShiftLockNotice(null);
       setSubtitleLangLockNotice(null);
@@ -894,7 +894,9 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
 
   // AI Voice Preview State (Listen to Thiha / Nilar / Pro Voices before generating video)
   const voicePreviewAudioRef = useRef<HTMLAudioElement | null>(null);
-  const [settingsSubTab, setSettingsSubTab] = useState<'video' | 'voice' | 'captions' | 'extra'>('video');
+  const [settingsSubTab, setSettingsSubTab] = useState<StudioSettingsSectionId>(
+    captionsOnlyDedicated ? 'captions' : 'video'
+  );
   const [isVoicePickerOpen, setIsVoicePickerOpen] = useState<boolean>(false);
   const [previewingVoiceId, setPreviewingVoiceId] = useState<VoiceGender | null>(null);
   const [isLoadingVoicePreview, setIsLoadingVoicePreview] = useState<boolean>(false);
@@ -1610,7 +1612,10 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
       onSaveJob(newJob, 0, {
         serverDeducted: Boolean(data.server_deducted),
         remainingCredits:
-          typeof data.remaining_credits === 'number' ? data.remaining_credits : undefined
+          typeof data.remaining_credits === 'number' ? data.remaining_credits : undefined,
+        isFreeMode: isFreeTier,
+        freeRemaining:
+          typeof data.remaining_free_videos === 'number' ? data.remaining_free_videos : undefined
       });
     } catch (err) {
       playUiSound('error');
@@ -1975,15 +1980,6 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
   const freeVoices = VOICE_OPTIONS.filter((v) => v.tier === 'free');
   const proVoices = VOICE_OPTIONS.filter((v) => v.tier === 'pro');
 
-  const handleToggleModeSwitch = () => {
-    playUiSound('select');
-    if (isFreeTier) {
-      onNavigateToProStudio?.();
-    } else {
-      onNavigateToFreeStudio?.();
-    }
-  };
-
   const workflowState = resolveStudioWorkflowStep(hasLoadedVideo, isGenerating, isDone);
 
   const inspectorContent = (
@@ -1991,34 +1987,44 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
       {rightSidebarTab === 'settings' ? (
             /* Settings Tab — Clean 4-Tab Sectioned Inspector */
             <>
-              {/* Mode & Quota / Credit Info Banner with Smooth Swipe/On-Off Switch */}
+              {/* Unified Pro Mod Tier & Quota Status Banner */}
               <div className="flex flex-col gap-2 rounded-xl border border-stone-200/90 bg-white/85 px-3 py-2.5 text-[11px] dark:border-slate-800 dark:bg-[#111720]">
                 <div className="flex items-center justify-between gap-2">
                   {isFreeTier ? (
                     <div className="flex flex-col gap-0.5 min-w-0">
                       <span className="font-bold text-teal-700 dark:text-teal-300 truncate">
-                        {uiLang === 'my'
-                          ? `Free Mode · တစ်ရက် ${freeLimit} ပုဒ် (၂:၄၀ မိနစ်)`
-                          : `Free Mode · ${freeLimit}/day (Max 2:40m)`}
+                        {captionsOnlyDedicated
+                          ? uiLang === 'my'
+                            ? `FREE · စာတန်းထိုးသီးသန့် (${freeLimit} ပုဒ်/နေ့)`
+                            : `FREE · Subtitles Only (${freeLimit}/day)`
+                          : uiLang === 'my'
+                            ? `FREE MOD · တစ်ရက် ${freeLimit} ပုဒ် (၂:၃၀ မိနစ်)`
+                            : `FREE MOD · ${freeLimit}/day (Max 2:30m)`}
                       </span>
                       <span className="text-[10px] text-stone-500 dark:text-slate-400 tabular-nums">
                         {uiLang === 'my'
-                          ? `ယနေ့ကျန်: ${freeRemaining}/${freeLimit} ပုဒ် · Free အသံ ${freeVoices.length} မျိုး (API Key မလို)`
-                          : `Left today: ${freeRemaining}/${freeLimit} · ${freeVoices.length} Free Voices (No Key)`}
+                          ? `ယနေ့ကျန်: ${freeRemaining}/${freeLimit} ပုဒ် · Edit Tools Lock 🔒`
+                          : `Left today: ${freeRemaining}/${freeLimit} · Paid Edit Tools Locked 🔒`}
                       </span>
                     </div>
                   ) : (
                     <div className="flex flex-col gap-0.5 min-w-0">
                       <span className="font-bold text-amber-600 dark:text-amber-400 truncate">
-                        {uiLang === 'my'
-                          ? `PAID MODE · R2 + Brand + အသံ ၁၀ မျိုး`
-                          : `PAID MODE · R2 + Brand + All 10 Voices`}
+                        {captionsOnlyDedicated
+                          ? uiLang === 'my'
+                            ? `PRO · မြန်မာစာတန်းထိုး သီးသန့် (AI Voice မပါ)`
+                            : `PRO · Subtitles Only (No AI Voice)`
+                          : uiLang === 'my'
+                            ? `PRO MOD · Edit + R2 + အသံ ၁၀ မျိုး`
+                            : `PRO MOD · Edit + R2 + All 10 Voices`}
                       </span>
                       <span className="text-[10px] text-stone-500 dark:text-slate-400 tabular-nums">
                         {effectivePaidMode
                           ? uiLang === 'my'
-                            ? `♾️ UNLIMITED (Credit ဖြတ်ခြင်းမရှိ · Server Verified)`
-                            : `♾️ UNLIMITED (Zero Credit Deduction · Server Verified)`
+                            ? captionsOnlyDedicated
+                              ? `♾️ UNLIMITED (စာတန်းထိုး & Edit Tools အစုံ ဖွင့်ထားသည်)`
+                              : `♾️ UNLIMITED (Edit Tools အစုံ ဖွင့်ထားသည်)`
+                            : `♾️ UNLIMITED (All Edit Tools Unlocked)`
                           : uiLang === 'my'
                             ? `🔒 PAID MODE ဝယ်ယူရန် လိုအပ်ပါသည်`
                             : `🔒 PAID MODE Required — View Plans`}
@@ -2026,94 +2032,35 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                     </div>
                   )}
 
-                  {/* Swipeable On/Off Switch: Free Mode <-> PAID MODE */}
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={!isFreeTier}
-                    aria-label="Switch between Free Mode and Paid Mode"
-                    data-testid="studio-mode-swipe-toggle"
-                    onPointerDown={(e) => {
-                      modeSwipeStartXRef.current = e.clientX;
-                      modeJustSwipedRef.current = false;
-                    }}
-                    onPointerUp={(e) => {
-                      const startX = modeSwipeStartXRef.current;
-                      modeSwipeStartXRef.current = null;
-                      if (startX !== null) {
-                        const dx = e.clientX - startX;
-                        if (Math.abs(dx) >= 16) {
-                          modeJustSwipedRef.current = true;
-                          if ((dx > 0 && isFreeTier) || (dx < 0 && !isFreeTier)) {
-                            handleToggleModeSwitch();
-                          }
-                        }
-                      }
-                    }}
-                    onClick={() => {
-                      if (modeJustSwipedRef.current) {
-                        modeJustSwipedRef.current = false;
-                        return;
-                      }
-                      handleToggleModeSwitch();
-                    }}
-                    className={`relative inline-flex h-8 w-[124px] shrink-0 touch-pan-y cursor-pointer items-center justify-between rounded-xl border p-1 transition-all duration-200 select-none ${
-                      !isFreeTier
-                        ? 'border-amber-500/40 bg-amber-500/12'
-                        : 'border-teal-500/40 bg-teal-500/12'
-                    }`}
-                  >
-                    <span
-                      className={`pointer-events-none absolute top-0.5 bottom-0.5 w-[58px] rounded-lg shadow-sm transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
-                        !isFreeTier
-                          ? 'translate-x-[58px] bg-amber-500'
-                          : 'translate-x-0 bg-teal-600'
-                      }`}
-                    />
-                    <span
-                      className={`relative z-10 flex w-[58px] items-center justify-center text-[10px] font-bold transition-colors ${
-                        isFreeTier ? 'text-white' : 'text-stone-500 dark:text-slate-400'
-                      }`}
+                  {isFreeTier && onNavigateToWallet ? (
+                    <button
+                      type="button"
+                      data-testid="studio-upgrade-paid-btn"
+                      onClick={() => {
+                        playUiSound('tap');
+                        onNavigateToWallet();
+                      }}
+                      className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-xl bg-amber-500 px-3 text-[10.5px] font-bold text-slate-950 shadow-xs transition-all hover:bg-amber-400"
                     >
-                      Free
+                      <Crown className="size-3" />
+                      <span>{uiLang === 'my' ? 'Paid ဝယ်မည်' : 'Upgrade'}</span>
+                    </button>
+                  ) : (
+                    <span className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-amber-500/15 px-2.5 font-mono text-[10px] font-extrabold text-amber-600 dark:text-amber-300">
+                      <Crown className="size-3" />
+                      <span>PRO</span>
                     </span>
-                    <span
-                      className={`relative z-10 flex w-[58px] items-center justify-center text-[10px] font-bold transition-colors ${
-                        !isFreeTier ? 'text-slate-950' : 'text-stone-500 dark:text-slate-400'
-                      }`}
-                    >
-                      Paid
-                    </span>
-                  </button>
+                  )}
                 </div>
               </div>
 
-              {/* 4-Tab Section Bar (VIDEO SIZE · Voice · Captions · Copyright Effects) */}
+              {/* Section Tab Bar (Recap: 4 tabs · Captions-Only Dedicated: Captions, VIDEO SIZE, Copyright Effects — ZERO Voice/Recap tabs) */}
               <div
                 role="tablist"
                 aria-label="Edit setting sections"
                 className="flex items-center justify-between gap-1 rounded-xl border border-stone-200/90 bg-[#EFECE5] p-1 shrink-0 dark:border-slate-800 dark:bg-[#141B24]"
               >
-                {(
-                  [
-                    {
-                      id: 'video',
-                      label: 'VIDEO SIZE'
-                    },
-                    {
-                      id: 'voice',
-                      label: 'Voice'
-                    },
-                    {
-                      id: 'captions',
-                      label: 'Captions'
-                    },
-                    {
-                      id: 'extra',
-                      label: 'Copyright Effects'
-                    }
-                  ] as const
-                ).map((sub) => {
+                {getStudioSettingsTabs(captionsOnlyDedicated).map((sub) => {
                   const active = settingsSubTab === sub.id;
                   return (
                     <button
@@ -2171,58 +2118,73 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                     </select>
                   </div>
 
-                  {/* Fit Mode, Position, Focus & Frame Zoom */}
+                  {/* Fit Mode, Position, Focus & Frame Zoom (Paid Edit) */}
                   <div
                     data-testid="aspect-framing-card"
                     className="flex flex-col gap-2.5 border-t border-stone-200/70 pt-3 dark:border-slate-800"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex flex-col">
-                        <span className="text-xs font-semibold text-stone-800 dark:text-slate-200">
-                          Fit Mode
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-semibold text-stone-800 dark:text-slate-200">
+                            Fit Mode
+                          </span>
+                          {isFreeTier && (
+                            <span
+                              data-testid="fit-mode-paid-lock-badge"
+                              className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-400"
+                            >
+                              <Lock className="size-2.5" />
+                              Paid
+                            </span>
+                          )}
+                        </div>
                         <span className="text-[10px] text-stone-400 dark:text-slate-500">
-                          {editConfig.fitMode === 'pad'
+                          {effectiveEditConfig.fitMode === 'pad'
                             ? 'ON · Full Frame (Blur BG)'
                             : 'OFF · Fill Frame (Crop)'}
                         </span>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
-                        {(editConfig.padSize !== 1.0 ||
-                          editConfig.padX !== 0 ||
-                          editConfig.padY !== 0 ||
-                          editConfig.frameZoom !== 100) && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              playUiSound('tap');
-                              setEditConfig((prev) => ({
-                                ...prev,
-                                padSize: 1.0,
-                                padX: 0,
-                                padY: 0,
-                                frameZoom: 100
-                              }));
-                            }}
-                            className="cursor-pointer text-[10px] font-semibold text-amber-600 dark:text-amber-400 hover:underline"
-                          >
-                            Reset
-                          </button>
-                        )}
+                        {!isFreeTier &&
+                          (editConfig.padSize !== 1.0 ||
+                            editConfig.padX !== 0 ||
+                            editConfig.padY !== 0 ||
+                            editConfig.frameZoom !== 100) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playUiSound('tap');
+                                setEditConfig((prev) => ({
+                                  ...prev,
+                                  padSize: 1.0,
+                                  padX: 0,
+                                  padY: 0,
+                                  frameZoom: 100
+                                }));
+                              }}
+                              className="cursor-pointer text-[10px] font-semibold text-amber-600 dark:text-amber-400 hover:underline"
+                            >
+                              Reset
+                            </button>
+                          )}
                         <span
                           className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] font-bold ${
-                            editConfig.fitMode === 'pad'
+                            effectiveEditConfig.fitMode === 'pad'
                               ? 'bg-teal-500/15 text-teal-600 dark:text-teal-400'
                               : 'bg-stone-200/80 text-stone-500 dark:bg-slate-800 dark:text-slate-400'
                           }`}
                         >
-                          {editConfig.fitMode === 'pad' ? 'ON' : 'OFF'}
+                          {effectiveEditConfig.fitMode === 'pad' ? 'ON' : 'OFF'}
                         </span>
                         <StreamWaveSwitch
                           testId="fit-mode-switch"
                           ariaLabel="Fit Mode"
-                          checked={editConfig.fitMode === 'pad'}
+                          checked={effectiveEditConfig.fitMode === 'pad'}
+                          disabled={isFreeTier}
+                          locked={isFreeTier}
                           onCheckedChange={(checked) => {
+                            if (isFreeTier) return;
                             setEditConfig((prev) => ({
                               ...prev,
                               fitMode: checked ? 'pad' : 'crop'
@@ -2232,9 +2194,9 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                       </div>
                     </div>
 
-                    {aspectRatio !== 'original' && (
+                    {aspectRatio !== 'original' && !isFreeTier && (
                       <>
-                        {editConfig.fitMode === 'pad' ? (
+                        {effectiveEditConfig.fitMode === 'pad' ? (
                           <div className="flex flex-col gap-2 pt-0.5">
                             <div className="flex flex-col gap-1">
                               <div className="flex items-center justify-between text-[11px]">
@@ -2242,7 +2204,7 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                                   Picture size
                                 </span>
                                 <span className="font-mono font-semibold text-stone-900 dark:text-white">
-                                  {editConfig.padSize.toFixed(2)}×
+                                  {effectiveEditConfig.padSize.toFixed(2)}×
                                 </span>
                               </div>
                               <input
@@ -2251,7 +2213,7 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                                 min={1}
                                 max={1.6}
                                 step={0.05}
-                                value={editConfig.padSize}
+                                value={effectiveEditConfig.padSize}
                                 onChange={(e) =>
                                   setEditConfig((prev) => ({
                                     ...prev,
@@ -2269,7 +2231,7 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                                     Move L/R
                                   </span>
                                   <span className="font-mono font-semibold text-stone-900 dark:text-white">
-                                    {editConfig.padX > 0 ? `+${editConfig.padX}` : editConfig.padX}
+                                    {effectiveEditConfig.padX > 0 ? `+${effectiveEditConfig.padX}` : effectiveEditConfig.padX}
                                   </span>
                                 </div>
                                 <input
@@ -2278,7 +2240,7 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                                   min={-100}
                                   max={100}
                                   step={5}
-                                  value={editConfig.padX}
+                                  value={effectiveEditConfig.padX}
                                   onChange={(e) =>
                                     setEditConfig((prev) => ({
                                       ...prev,
@@ -2295,7 +2257,7 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                                     Move U/D
                                   </span>
                                   <span className="font-mono font-semibold text-stone-900 dark:text-white">
-                                    {editConfig.padY > 0 ? `+${editConfig.padY}` : editConfig.padY}
+                                    {effectiveEditConfig.padY > 0 ? `+${effectiveEditConfig.padY}` : effectiveEditConfig.padY}
                                   </span>
                                 </div>
                                 <input
@@ -2304,7 +2266,7 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                                   min={-100}
                                   max={100}
                                   step={5}
-                                  value={editConfig.padY}
+                                  value={effectiveEditConfig.padY}
                                   onChange={(e) =>
                                     setEditConfig((prev) => ({
                                       ...prev,
@@ -2337,7 +2299,7 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                                     setEditConfig((prev) => ({ ...prev, focus: opt.id }));
                                   }}
                                   className={`cursor-pointer rounded-lg px-2.5 py-1 text-[10px] font-semibold transition-colors ${
-                                    editConfig.focus === opt.id
+                                    effectiveEditConfig.focus === opt.id
                                       ? 'bg-amber-500 text-slate-950'
                                       : 'text-stone-500 hover:text-stone-900 dark:text-slate-400 dark:hover:text-white'
                                   }`}
@@ -2351,42 +2313,66 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                       </>
                     )}
 
-                    {/* Frame Zoom (100% - 130%) */}
+                    {/* Frame Zoom (100% - 130%) — Paid Edit */}
                     <div className="flex flex-col gap-1">
                       <div className="flex items-center justify-between text-[11px]">
-                        <span className="text-stone-500 dark:text-slate-400">
-                          Frame Zoom
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-stone-500 dark:text-slate-400">
+                            Frame Zoom
+                          </span>
+                          {isFreeTier && (
+                            <span
+                              data-testid="frame-zoom-paid-lock-badge"
+                              className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-400"
+                            >
+                              <Lock className="size-2.5" />
+                              Paid
+                            </span>
+                          )}
+                        </div>
                         <span className="font-mono font-semibold text-stone-900 dark:text-white">
-                          {editConfig.frameZoom}%
+                          {effectiveEditConfig.frameZoom}%
                         </span>
                       </div>
                       <input
                         type="range"
                         data-testid="frame-zoom-slider"
+                        disabled={isFreeTier}
                         min={100}
                         max={130}
                         step={5}
-                        value={editConfig.frameZoom}
-                        onChange={(e) =>
+                        value={effectiveEditConfig.frameZoom}
+                        onChange={(e) => {
+                          if (isFreeTier) return;
                           setEditConfig((prev) => ({
                             ...prev,
                             frameZoom: Number(e.target.value)
-                          }))
-                        }
-                        className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-stone-200 accent-amber-500 dark:bg-slate-800"
+                          }));
+                        }}
+                        className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-stone-200 accent-amber-500 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-slate-800"
                       />
                     </div>
                   </div>
 
-                  {/* Blur Watermark + Adjust */}
+                  {/* Blur Watermark + Adjust (Paid Edit) */}
                   <div className="flex flex-col gap-2 border-t border-stone-200/70 pt-3 dark:border-slate-800">
                     <div className="flex items-center justify-between">
-                      <DottedTooltipLabel
-                        label="Blur watermark"
-                        tooltip="Hides watermarks, channel logos, or captions with blur."
-                      />
-                      {blurEnabled && (
+                      <div className="flex items-center gap-1.5">
+                        <DottedTooltipLabel
+                          label="Blur watermark"
+                          tooltip="Hides watermarks, channel logos, or captions with blur."
+                        />
+                        {isFreeTier && (
+                          <span
+                            data-testid="blur-watermark-paid-lock-badge"
+                            className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-400"
+                          >
+                            <Lock className="size-2.5" />
+                            Paid
+                          </span>
+                        )}
+                      </div>
+                      {blurEnabled && !isFreeTier && (
                         <button
                           type="button"
                           data-testid="blur-adjust-btn"
@@ -2407,8 +2393,10 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
 
                     <select
                       data-testid="blur-mode-select"
-                      value={blurMode}
+                      disabled={isFreeTier}
+                      value={isFreeTier ? 'off' : blurMode}
                       onChange={(e) => {
+                        if (isFreeTier) return;
                         playUiSound('select');
                         const next = e.target.value as BlurDropdownMode;
                         setBlurMode(next);
@@ -2426,7 +2414,7 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                           setIsOverlayEditMode(true);
                         }
                       }}
-                      className="h-10.5 w-full rounded-xl border border-stone-200/90 bg-white px-3 text-xs font-medium text-stone-900 shadow-2xs outline-none focus:border-amber-500 cursor-pointer dark:border-slate-700/80 dark:bg-[#151C26] dark:text-white"
+                      className="h-10.5 w-full rounded-xl border border-stone-200/90 bg-white px-3 text-xs font-medium text-stone-900 shadow-2xs outline-none focus:border-amber-500 cursor-pointer disabled:cursor-not-allowed disabled:opacity-55 dark:border-slate-700/80 dark:bg-[#151C26] dark:text-white"
                     >
                       <option value="off">Off (No Blur)</option>
                       <option value="auto">Auto (Device Optimized)</option>
@@ -2435,15 +2423,30 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                     </select>
                   </div>
 
-                  {/* Full-Width Original Subtitle Cover Band */}
+                  {/* Full-Width Original Subtitle Cover Band (Paid Edit) */}
                   <div className="flex flex-col gap-2 border-t border-stone-200/70 pt-3 dark:border-slate-800">
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-medium text-stone-800 dark:text-slate-200">
-                        Subtitle Cover Band
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-medium text-stone-800 dark:text-slate-200">
+                          Subtitle Cover Band
+                        </span>
+                        {isFreeTier && (
+                          <span
+                            data-testid="cover-band-paid-lock-badge"
+                            className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-400"
+                          >
+                            <Lock className="size-2.5" />
+                            Paid
+                          </span>
+                        )}
+                      </div>
                       <StreamWaveSwitch
-                        checked={editConfig.coverSubtitleBand.enabled}
+                        testId="cover-band-switch"
+                        checked={effectiveEditConfig.coverSubtitleBand.enabled}
+                        disabled={isFreeTier}
+                        locked={isFreeTier}
                         onCheckedChange={(checked) => {
+                          if (isFreeTier) return;
                           playUiSound('select');
                           setEditConfig((prev) => ({
                             ...prev,
@@ -2453,7 +2456,7 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                       />
                     </div>
 
-                    {editConfig.coverSubtitleBand.enabled && (
+                    {effectiveEditConfig.coverSubtitleBand.enabled && (
                       <div className="grid grid-cols-3 gap-2 pt-0.5">
                         <div className="flex flex-col gap-1">
                           <div className="flex items-center justify-between text-[10px]">
@@ -2541,8 +2544,8 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                 </div>
               )}
 
-              {/* TAB 2: VOICE · Mode (Recap/Translate), AI Voice, Script Style & Language */}
-              {settingsSubTab === 'voice' && (
+              {/* TAB 2: VOICE · Mode (Recap/Translate), AI Voice, Script Style & Language (hidden in Captions-Only Mod) */}
+              {!captionsOnlyDedicated && settingsSubTab === 'voice' && (
                 <div
                   data-testid="settings-panel-voice"
                   className="flex flex-col gap-3.5 rounded-2xl border border-stone-200/80 bg-white/85 p-3.5 dark:border-slate-800/90 dark:bg-[#111720]"
@@ -2964,28 +2967,45 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
 
                     {/* Language */}
                     <div className="flex flex-col gap-1.5">
-                      <span className="text-xs font-medium text-stone-500 dark:text-slate-400">
-                        Language
-                      </span>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-stone-500 dark:text-slate-400">
+                          Language
+                        </span>
+                        {isFreeTier && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-600 dark:text-amber-400">
+                            <Lock className="size-3" />
+                            <span>{uiLang === 'my' ? 'Free: မြန်မာသာ' : 'Burmese Only (Free)'}</span>
+                          </span>
+                        )}
+                      </div>
                       <div className="flex h-10.5 w-full items-center gap-2 rounded-xl border border-stone-200/90 bg-white px-3 text-xs font-medium text-stone-900 shadow-2xs dark:border-slate-700/80 dark:bg-[#151C26] dark:text-white">
                         <span className="text-sm">
                           {TARGET_LANGUAGES.find((l) => l.code === targetLanguage)?.flag || '🇲🇲'}
                         </span>
                         <select
-                          value={targetLanguage}
+                          value={isFreeTier ? 'my' : targetLanguage}
+                          disabled={isFreeTier}
                           onChange={(e) => {
+                            if (isFreeTier && e.target.value !== 'my') {
+                              playUiSound('blocked');
+                              setTargetLanguage('my');
+                              return;
+                            }
                             playUiSound('select');
                             setTargetLanguage(e.target.value as TargetLanguageCode);
                           }}
-                          className="w-full bg-transparent text-xs font-medium text-stone-900 dark:text-white outline-none cursor-pointer"
+                          className="w-full bg-transparent text-xs font-medium text-stone-900 dark:text-white outline-none cursor-pointer disabled:opacity-80 disabled:cursor-not-allowed"
                         >
                           {TARGET_LANGUAGES.map((l) => (
                             <option
                               key={l.code}
                               value={l.code}
+                              disabled={isFreeTier && l.code !== 'my'}
                               className="bg-white dark:bg-[#151C26] text-stone-900 dark:text-white"
                             >
-                              {l.labelEn}
+                              {isFreeTier && l.code !== 'my'
+                                ? `${l.labelEn} · 🔒 Paid`
+                                : l.labelEn}
                             </option>
                           ))}
                         </select>
@@ -3001,21 +3021,46 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                   data-testid="settings-panel-captions"
                   className="flex flex-col gap-3 rounded-2xl border border-stone-200/80 bg-white/85 p-3.5 dark:border-slate-800/90 dark:bg-[#111720]"
                 >
+                  {/* Dedicated Translate · Captions Only Banner */}
+                  {captionsOnlyDedicated && (
+                    <div
+                      data-testid="captions-only-dedicated-banner"
+                      className="rounded-xl border border-teal-500/35 bg-teal-500/[0.08] p-3 space-y-1"
+                    >
+                      <p className="text-xs font-extrabold text-teal-700 dark:text-teal-300">
+                        {uiLang === 'my'
+                          ? '💬 မြန်မာစာတန်းထိုး သီးသန့် (AI Voice မပါ)'
+                          : '💬 Translate · Captions Only (No AI Voice)'}
+                      </p>
+                      <p className="text-[11px] text-stone-600 dark:text-slate-300 leading-relaxed">
+                        {uiLang === 'my'
+                          ? 'ဗီဒီယို မူရင်းအသံအတိုင်း ထားပြီး AI Voice မပါဘဲ မြန်မာစာတန်းထိုး (Burmese Subtitles) သီးသန့်ထုတ်ပေးမည့် Setting များသာ ဖြစ်ပါသည်။'
+                          : 'Keeps original video audio untouched with zero AI voiceover — subtitle settings only.'}
+                      </p>
+                    </div>
+                  )}
+
                   {/* Captions Toggle + Style */}
                   <div className="flex flex-col gap-2.5">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-semibold text-stone-900 dark:text-white">
                         Captions
                       </span>
-                      <StreamWaveSwitch
-                        checked={subtitleConfig.enabled}
-                        onCheckedChange={(checked) => {
-                          setSubtitleConfig({ ...subtitleConfig, enabled: checked });
-                          if (!checked && mode === 'translate' && translateAudio === 'captions-only') {
-                            setTranslateAudio('dub');
-                          }
-                        }}
-                      />
+                      {captionsOnlyDedicated ? (
+                        <span className="rounded-md bg-teal-500/15 px-2 py-0.5 text-[10px] font-bold text-teal-700 dark:text-teal-300">
+                          {uiLang === 'my' ? 'ON · စာတန်းထိုးသီးသန့်' : 'ON · Subtitles Only'}
+                        </span>
+                      ) : (
+                        <StreamWaveSwitch
+                          checked={subtitleConfig.enabled}
+                          onCheckedChange={(checked) => {
+                            setSubtitleConfig({ ...subtitleConfig, enabled: checked });
+                            if (!checked && mode === 'translate' && translateAudio === 'captions-only') {
+                              setTranslateAudio('dub');
+                            }
+                          }}
+                        />
+                      )}
                     </div>
 
                     {subtitleConfig.enabled && (
@@ -3032,13 +3077,13 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                     )}
                   </div>
 
-                  {!subtitleConfig.enabled && (
+                  {!subtitleConfig.enabled && !captionsOnlyDedicated && (
                     <p className="border-t border-stone-200/70 pt-3 text-[11px] text-stone-500 dark:border-slate-800 dark:text-slate-400">
                       Captions are turned off. Turn on Captions to customize language, fonts, colors, and size.
                     </p>
                   )}
 
-                  {subtitleConfig.enabled && (
+                  {(subtitleConfig.enabled || captionsOnlyDedicated) && (
                     <div className="flex flex-col gap-3 border-t border-stone-200/70 pt-3 dark:border-slate-800">
                       {/* Subtitle Display Language Selector */}
                       <div className="flex flex-col gap-2">
@@ -3051,7 +3096,8 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                               ? 'Translating...'
                               : isFreeTier
                                 ? 'FREE · MY ONLY'
-                                : (effectiveSubtitleConfig.subtitleLanguage || 'my') === targetLanguage
+                                : captionsOnlyDedicated ||
+                                    (effectiveSubtitleConfig.subtitleLanguage || 'my') === targetLanguage
                                   ? `${(effectiveSubtitleConfig.subtitleLanguage || 'my').toUpperCase()} SUB`
                                   : `${(effectiveSubtitleConfig.subtitleLanguage || 'my').toUpperCase()} SUB · ${targetLanguage.toUpperCase()} VOICE`}
                           </span>
@@ -3074,9 +3120,11 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                                 {langOpt.flag} {langOpt.labelEn}{' '}
                                 {isLocked
                                   ? '(Paid Mode Only)'
-                                  : langOpt.code === targetLanguage
-                                    ? '(Matches Voice Language)'
-                                    : '(Translated Subtitles)'}
+                                  : captionsOnlyDedicated
+                                    ? '(Original Audio + Subtitles)'
+                                    : langOpt.code === targetLanguage
+                                      ? '(Matches Voice Language)'
+                                      : '(Translated Subtitles)'}
                               </option>
                             );
                           })}
@@ -3133,20 +3181,23 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                           </p>
                         )}
 
-                        {(effectiveSubtitleConfig.subtitleLanguage || 'my') !== targetLanguage && (
-                          <p className="text-[11px] leading-relaxed text-teal-700 dark:text-teal-400">
-                            ✓ Voiceover stays{' '}
-                            {TARGET_LANGUAGES.find((l) => l.code === targetLanguage)?.labelEn ||
-                              targetLanguage}{' '}
-                            while on-screen & exported subtitles translate to{' '}
-                            {TARGET_LANGUAGES.find((l) => l.code === effectiveSubtitleConfig.subtitleLanguage)?.labelEn ||
-                              effectiveSubtitleConfig.subtitleLanguage}
-                            .
-                          </p>
-                        )}
+                        {!captionsOnlyDedicated &&
+                          (effectiveSubtitleConfig.subtitleLanguage || 'my') !== targetLanguage && (
+                            <p className="text-[11px] leading-relaxed text-teal-700 dark:text-teal-400">
+                              ✓ Voiceover stays{' '}
+                              {TARGET_LANGUAGES.find((l) => l.code === targetLanguage)?.labelEn ||
+                                targetLanguage}{' '}
+                              while on-screen & exported subtitles translate to{' '}
+                              {TARGET_LANGUAGES.find(
+                                (l) => l.code === effectiveSubtitleConfig.subtitleLanguage
+                              )?.labelEn || effectiveSubtitleConfig.subtitleLanguage}
+                              .
+                            </p>
+                          )}
                       </div>
 
-                      {(effectiveSubtitleConfig.subtitleLanguage || 'my') === 'my' && targetLanguage === 'my' && (
+                      {(effectiveSubtitleConfig.subtitleLanguage || 'my') === 'my' &&
+                        (captionsOnlyDedicated || targetLanguage === 'my') && (
                         <div className="flex flex-col gap-2 border-t border-stone-200/70 pt-3 dark:border-slate-800">
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-xs font-medium text-stone-500 dark:text-slate-400">
@@ -3328,29 +3379,42 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                         </span>
                       </div>
 
-                      {/* Caption Color Presets & Outline Width */}
+                      {/* Caption Color Presets & Outline Width (Paid Edit) */}
                       <div className="flex flex-col gap-2 pt-0.5">
                         <div className="flex items-center justify-between">
-                          <span className="text-xs text-stone-500 dark:text-slate-400">
-                            Caption color
-                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs text-stone-500 dark:text-slate-400">
+                              Caption color
+                            </span>
+                            {isFreeTier && (
+                              <span
+                                data-testid="caption-color-paid-lock-badge"
+                                className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-400"
+                              >
+                                <Lock className="size-2.5" />
+                                Paid
+                              </span>
+                            )}
+                          </div>
                           <div className="flex items-center gap-1.5">
                             {CAPTION_COLOR_PRESETS.map((preset) => {
-                              const isSelected = editConfig.captionTextColor === preset.hex;
+                              const isSelected = effectiveEditConfig.captionTextColor === preset.hex;
                               return (
                                 <button
                                   key={preset.id}
                                   type="button"
+                                  disabled={isFreeTier}
                                   data-testid={`caption-color-${preset.id}`}
                                   title={preset.label}
                                   onClick={() => {
+                                    if (isFreeTier) return;
                                     playUiSound('select');
                                     setEditConfig((prev) => ({
                                       ...prev,
                                       captionTextColor: preset.hex
                                     }));
                                   }}
-                                  className={`flex size-5 cursor-pointer items-center justify-center rounded-full border transition-transform active:scale-90 ${
+                                  className={`flex size-5 cursor-pointer items-center justify-center rounded-full border transition-transform active:scale-90 disabled:cursor-not-allowed disabled:opacity-45 ${
                                     isSelected
                                       ? 'scale-110 border-amber-500 ring-2 ring-amber-500/35'
                                       : 'border-stone-300 dark:border-slate-700'
@@ -3373,31 +3437,41 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                                 Outline thickness
                               </span>
                               <span className="font-mono text-[11px] font-semibold text-stone-900 dark:text-white">
-                                {editConfig.captionOutlineWidth}px
+                                {effectiveEditConfig.captionOutlineWidth}px
                               </span>
                             </div>
                             <input
                               type="range"
+                              disabled={isFreeTier}
                               min={0}
                               max={8}
                               step={1}
-                              value={editConfig.captionOutlineWidth}
-                              onChange={(e) =>
+                              value={effectiveEditConfig.captionOutlineWidth}
+                              onChange={(e) => {
+                                if (isFreeTier) return;
                                 setEditConfig((prev) => ({
                                   ...prev,
                                   captionOutlineWidth: Number(e.target.value)
-                                }))
-                              }
-                              className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-stone-200 accent-amber-500 dark:bg-slate-800"
+                                }));
+                              }}
+                              className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-stone-200 accent-amber-500 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-slate-800"
                             />
                           </div>
                         )}
                       </div>
 
-                      {/* Scale Slider */}
+                      {/* Scale Slider (Paid Edit) */}
                       <div className="flex flex-col gap-1.5 pt-1">
                         <div className="flex items-center justify-between text-xs">
-                          <span className="text-stone-500 dark:text-slate-400">Scale</span>
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-stone-500 dark:text-slate-400">Scale</span>
+                            {isFreeTier && (
+                              <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-400">
+                                <Lock className="size-2.5" />
+                                Paid
+                              </span>
+                            )}
+                          </div>
                           <span className="font-mono text-[11px] font-semibold text-stone-900 dark:text-white">
                             {scalePercent}%
                           </span>
@@ -3405,17 +3479,19 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                         <input
                           type="range"
                           data-testid="subtitle-scale-slider"
+                          disabled={isFreeTier}
                           min={12}
                           max={68}
                           step={2}
                           value={subtitleConfig.fontSize}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            if (isFreeTier) return;
                             setSubtitleConfig({
                               ...subtitleConfig,
                               fontSize: Number(e.target.value)
-                            })
-                          }
-                          className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-stone-200 accent-amber-500 dark:bg-slate-800"
+                            });
+                          }}
+                          className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-stone-200 accent-amber-500 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-slate-800"
                         />
                       </div>
                     </div>
@@ -3790,47 +3866,73 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                     </div>
 
                     <div className="flex items-center justify-between border-b border-stone-100 py-2 dark:border-slate-800/70">
-                      <DottedTooltipLabel
-                        label="FHD 1080p"
-                        tooltip={
-                          isFreeTier
-                            ? 'Pro feature — Free plan renders at 720p. Upgrade to unlock 1080p.'
-                            : 'Render output at up to 1920×1080. Off = 720p.'
-                        }
-                      />
+                      <div className="flex items-center gap-1.5">
+                        <DottedTooltipLabel
+                          label="FHD 1080p"
+                          tooltip={
+                            isFreeTier
+                              ? 'Pro feature — Free plan renders at 720p. Upgrade to unlock 1080p.'
+                              : 'Render output at up to 1920×1080. Off = 720p.'
+                          }
+                        />
+                        {isFreeTier && (
+                          <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-400">
+                            <Lock className="size-2.5" />
+                            Paid
+                          </span>
+                        )}
+                      </div>
                       <StreamWaveSwitch
-                        checked={!isFreeTier && effects.outputHD}
+                        checked={!isFreeTier && effectiveEffects.outputHD}
                         disabled={isFreeTier}
                         locked={isFreeTier}
-                        onCheckedChange={(v) => setEffects({ ...effects, outputHD: v })}
+                        onCheckedChange={(v) => !isFreeTier && setEffects({ ...effects, outputHD: v })}
                       />
                     </div>
 
                     <div className="flex items-center justify-between border-b border-stone-100 py-2 dark:border-slate-800/70">
-                      <DottedTooltipLabel
-                        label="Dynamic zoom"
-                        tooltip={
-                          isFreeTier
-                            ? 'Pro feature — Upgrade to unlock dynamic zoom.'
-                            : 'Adds subtle zooms to keep viewers engaged.'
-                        }
-                      />
+                      <div className="flex items-center gap-1.5">
+                        <DottedTooltipLabel
+                          label="Dynamic zoom"
+                          tooltip={
+                            isFreeTier
+                              ? 'Pro feature — Upgrade to unlock dynamic zoom.'
+                              : 'Adds subtle zooms to keep viewers engaged.'
+                          }
+                        />
+                        {isFreeTier && (
+                          <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-400">
+                            <Lock className="size-2.5" />
+                            Paid
+                          </span>
+                        )}
+                      </div>
                       <StreamWaveSwitch
-                        checked={!isFreeTier && effects.zoom}
+                        checked={!isFreeTier && effectiveEffects.zoom}
                         disabled={isFreeTier}
                         locked={isFreeTier}
-                        onCheckedChange={(v) => setEffects({ ...effects, zoom: v })}
+                        onCheckedChange={(v) => !isFreeTier && setEffects({ ...effects, zoom: v })}
                       />
                     </div>
 
                     <div className="flex items-center justify-between border-b border-stone-100 py-2 dark:border-slate-800/70">
-                      <DottedTooltipLabel
-                        label="Mirror flip"
-                        tooltip="Flips the video horizontally to help prevent copyright strikes."
-                      />
+                      <div className="flex items-center gap-1.5">
+                        <DottedTooltipLabel
+                          label="Mirror flip"
+                          tooltip="Flips the video horizontally to help prevent copyright strikes."
+                        />
+                        {isFreeTier && (
+                          <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-400">
+                            <Lock className="size-2.5" />
+                            Paid
+                          </span>
+                        )}
+                      </div>
                       <StreamWaveSwitch
-                        checked={effects.mirror}
-                        onCheckedChange={(v) => setEffects({ ...effects, mirror: v })}
+                        checked={!isFreeTier && effectiveEffects.mirror}
+                        disabled={isFreeTier}
+                        locked={isFreeTier}
+                        onCheckedChange={(v) => !isFreeTier && setEffects({ ...effects, mirror: v })}
                       />
                     </div>
 
@@ -3839,15 +3941,28 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                         <div className="flex items-center gap-1.5">
                           <DottedTooltipLabel
                             label="Color shift"
-                            tooltip="Pick from 20 cinematic color grading effects. Vivid Warm is free; extra effects are Paid Mode only."
+                            tooltip="Pick from 20 cinematic color grading effects. Paid Mode Only."
                           />
-                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-700 dark:text-amber-300">
-                            20 CapCut FX
-                          </span>
+                          {isFreeTier ? (
+                            <span
+                              data-testid="color-shift-paid-lock-badge"
+                              className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-400"
+                            >
+                              <Lock className="size-2.5" />
+                              Paid
+                            </span>
+                          ) : (
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-700 dark:text-amber-300">
+                              20 CapCut FX
+                            </span>
+                          )}
                         </div>
                         <StreamWaveSwitch
-                          checked={effectiveEffects.colorShift}
+                          checked={!isFreeTier && effectiveEffects.colorShift}
+                          disabled={isFreeTier}
+                          locked={isFreeTier}
                           onCheckedChange={(v) => {
+                            if (isFreeTier) return;
                             setColorShiftLockNotice(null);
                             setEffects((prev) => ({
                               ...prev,
@@ -3865,14 +3980,17 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                       <div className="mt-2">
                         <CapCutFilterGrid
                           uiLang={uiLang}
-                          enabled={effectiveEffects.colorShift}
+                          disabled={isFreeTier}
+                          enabled={!isFreeTier && effectiveEffects.colorShift}
                           selectedPresetId={effectiveEffects.colorShiftPreset || 'capcut_4k'}
                           testIdPrefix="color-shift-preset"
                           onSelectNone={() => {
+                            if (isFreeTier) return;
                             setColorShiftLockNotice(null);
                             setEffects((prev) => ({ ...prev, colorShift: false }));
                           }}
                           onSelectPreset={(presetId) => {
+                            if (isFreeTier) return;
                             setColorShiftLockNotice(null);
                             setEffects((prev) => ({
                               ...prev,
@@ -3893,37 +4011,69 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                     </div>
 
                     <div className="flex items-center justify-between border-b border-stone-100 py-2 dark:border-slate-800/70">
-                      <DottedTooltipLabel
-                        label="Slight crop"
-                        tooltip="Trims 4% of edges to help pass automated content checks."
-                      />
+                      <div className="flex items-center gap-1.5">
+                        <DottedTooltipLabel
+                          label="Slight crop"
+                          tooltip="Trims 4% of edges to help pass automated content checks."
+                        />
+                        {isFreeTier && (
+                          <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-400">
+                            <Lock className="size-2.5" />
+                            Paid
+                          </span>
+                        )}
+                      </div>
                       <StreamWaveSwitch
-                        checked={effects.crop}
-                        onCheckedChange={(v) => setEffects({ ...effects, crop: v })}
+                        checked={!isFreeTier && effectiveEffects.crop}
+                        disabled={isFreeTier}
+                        locked={isFreeTier}
+                        onCheckedChange={(v) => !isFreeTier && setEffects({ ...effects, crop: v })}
                       />
                     </div>
 
                     <div className="flex items-center justify-between border-b border-stone-100 py-2 dark:border-slate-800/70">
-                      <DottedTooltipLabel
-                        label="Film grain"
-                        tooltip="Adds light cinematic texture to frames."
-                      />
+                      <div className="flex items-center gap-1.5">
+                        <DottedTooltipLabel
+                          label="Film grain"
+                          tooltip="Adds light cinematic texture to frames."
+                        />
+                        {isFreeTier && (
+                          <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-400">
+                            <Lock className="size-2.5" />
+                            Paid
+                          </span>
+                        )}
+                      </div>
                       <StreamWaveSwitch
-                        checked={effects.grain}
-                        onCheckedChange={(v) => setEffects({ ...effects, grain: v })}
+                        checked={!isFreeTier && effectiveEffects.grain}
+                        disabled={isFreeTier}
+                        locked={isFreeTier}
+                        onCheckedChange={(v) => !isFreeTier && setEffects({ ...effects, grain: v })}
                       />
                     </div>
 
-                    <div className="flex items-center justify-between pt-2 pb-0.5">
-                      <DottedTooltipLabel
-                        label="Audio pitch"
-                        tooltip="Shifts voice pitch by +5% to avoid automated sound matches."
-                      />
-                      <StreamWaveSwitch
-                        checked={effects.pitchShift}
-                        onCheckedChange={(v) => setEffects({ ...effects, pitchShift: v })}
-                      />
-                    </div>
+                    {!captionsOnlyDedicated && (
+                      <div className="flex items-center justify-between pt-2 pb-0.5">
+                        <div className="flex items-center gap-1.5">
+                          <DottedTooltipLabel
+                            label="Audio pitch"
+                            tooltip="Shifts voice pitch by +5% to avoid automated sound matches."
+                          />
+                          {isFreeTier && (
+                            <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-400">
+                              <Lock className="size-2.5" />
+                              Paid
+                            </span>
+                          )}
+                        </div>
+                        <StreamWaveSwitch
+                          checked={!isFreeTier && effectiveEffects.pitchShift}
+                          disabled={isFreeTier}
+                          locked={isFreeTier}
+                          onCheckedChange={(v) => !isFreeTier && setEffects({ ...effects, pitchShift: v })}
+                        />
+                      </div>
+                    )}
 
                     {/* Timed Blur & Timed Add Text Overlays inside Copyright Settings (Credit Mode Only) */}
                     <CopyrightTimedOverlaysPanel
@@ -4046,13 +4196,13 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
               },
               {
                 num: 2,
-                titleMy: 'အသံ/စာတန်း',
-                titleEn: 'Voice & Subs'
+                titleMy: captionsOnlyDedicated ? 'စာတန်းထိုး Setting' : 'အသံ/စာတန်း',
+                titleEn: captionsOnlyDedicated ? 'Subtitle Style' : 'Voice & Subs'
               },
               {
                 num: 3,
-                titleMy: 'Recap ထုတ်မည်',
-                titleEn: 'Export Recap'
+                titleMy: captionsOnlyDedicated ? 'စာတန်းထိုး ထုတ်မည်' : 'Recap ထုတ်မည်',
+                titleEn: captionsOnlyDedicated ? 'Export Subtitles' : 'Export Recap'
               }
             ].map((step) => {
               const isActive = workflowState.activeStep === step.num;
@@ -4234,9 +4384,10 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
               aspectRatio={aspectRatio}
               blurEnabled={blurEnabled}
               blurStyle={blurStyle}
-              blurRegions={blurRegions}
-              onChangeBlurRegions={setBlurRegions}
+              blurRegions={isFreeTier ? [] : blurRegions}
+              onChangeBlurRegions={(next) => !isFreeTier && setBlurRegions(next)}
               onEnableBlur={() => {
+                if (isFreeTier) return;
                 if (blurMode === 'off') {
                   setBlurMode('auto');
                 }
@@ -4348,12 +4499,20 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                   </p>
                   <p className="mt-1.5 text-[11px] font-medium text-stone-400 dark:text-slate-500 text-center">
                     {isFreeTier
-                      ? uiLang === 'my'
-                        ? `Free Mode: တစ်ရက် ${freeLimit} ပုဒ် · ဗီဒီယို ၁ ပုဒ် အများဆုံး 2:40 မိနစ် (160s)`
-                        : `Free Mode: ${freeLimit} videos/day · Max 2:40 mins (160s) per video`
-                      : uiLang === 'my'
-                        ? `PAID MODE: ♾️ UNLIMITED (Credit ဖြတ်ခြင်းမရှိ) · FHD 1080p & AI အသံအစုံ ၁၀ မျိုး`
-                        : `PAID MODE: ♾️ UNLIMITED (Zero Credits) · FHD 1080p & All 10 AI Voices`}
+                      ? captionsOnlyDedicated
+                        ? uiLang === 'my'
+                          ? `Free Mode: တစ်ရက် ${freeLimit} ပုဒ် · ဗီဒီယို ၁ ပုဒ် အများဆုံး 2:30 မိနစ် (စာတန်းထိုးသီးသန့်)`
+                          : `Free Mode: ${freeLimit} videos/day · Max 2:30 mins (Subtitles Only)`
+                        : uiLang === 'my'
+                          ? `Free Mode: တစ်ရက် ${freeLimit} ပုဒ် · ဗီဒီယို ၁ ပုဒ် အများဆုံး 2:30 မိနစ် (150s)`
+                          : `Free Mode: ${freeLimit} videos/day · Max 2:30 mins (150s) per video`
+                      : captionsOnlyDedicated
+                        ? uiLang === 'my'
+                          ? `PAID MODE: ♾️ UNLIMITED (Credit ဖြတ်ခြင်းမရှိ) · FHD 1080p & မြန်မာစာတန်းထိုး သီးသန့်`
+                          : `PAID MODE: ♾️ UNLIMITED · FHD 1080p & Burmese Subtitles Only`
+                        : uiLang === 'my'
+                          ? `PAID MODE: ♾️ UNLIMITED (Credit ဖြတ်ခြင်းမရှိ) · FHD 1080p & AI အသံအစုံ ၁၀ မျိုး`
+                          : `PAID MODE: ♾️ UNLIMITED (Zero Credits) · FHD 1080p & All 10 AI Voices`}
                   </p>
                 </div>
               ) : (
@@ -4430,8 +4589,8 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                   }
                 >
                   {videoDuration > FREE_MAX_DURATION_SEC
-                    ? `${videoDuration}s video (Exceeds Free 160s / 2:40m limit — Switch to PAID MODE)`
-                    : `${videoDuration}s video · 720p · Free (${freeRemaining}/${freeLimit} left today, max 2:40m)`}
+                    ? `${videoDuration}s video (Exceeds Free 150s / 2:30m limit — Switch to PAID MODE)`
+                    : `${videoDuration}s video · 720p · Free (${freeRemaining}/${freeLimit} left today, max 2:30m)`}
                 </span>
               ) : (
                 <span>
@@ -4568,7 +4727,13 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                     className="inline-flex h-10 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-stone-200/90 bg-white px-4 text-xs font-semibold text-stone-700 shadow-2xs transition-all hover:bg-stone-50 active:scale-95 dark:border-slate-700/80 dark:bg-[#151C26] dark:text-slate-200 dark:hover:bg-[#1D2735]"
                   >
                     <RotateCcw className="size-3.5" />
-                    <span>{t.newRecapBtn}</span>
+                    <span>
+                      {captionsOnlyDedicated
+                        ? uiLang === 'my'
+                          ? 'ဗီဒီယိုအသစ်'
+                          : 'New Video'
+                        : t.newRecapBtn}
+                    </span>
                   </button>
                 </>
               )}
@@ -4592,9 +4757,15 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                       ? freeRemaining <= 0
                         ? `Daily Limit Reached (0/${freeLimit})`
                         : videoDuration > FREE_MAX_DURATION_SEC
-                          ? 'Exceeds 2:40m Free Limit'
-                          : t.generateBtn
-                      : `${t.generateBtn} · UNLIMITED`}
+                          ? 'Exceeds 2:30m Free Limit'
+                          : captionsOnlyDedicated
+                            ? uiLang === 'my'
+                              ? 'စာတန်းထိုး ထုတ်မည်'
+                              : 'Generate Subtitles'
+                            : t.generateBtn
+                      : captionsOnlyDedicated
+                        ? `${uiLang === 'my' ? 'စာတန်းထိုး ထုတ်မည်' : 'Generate Subtitles'} · UNLIMITED`
+                        : `${t.generateBtn} · UNLIMITED`}
                 </span>
               </button>
             </div>
@@ -4616,8 +4787,8 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                     ? `${videoDuration}s · Done`
                     : isFreeTier
                       ? videoDuration > FREE_MAX_DURATION_SEC
-                        ? `${videoDuration}s (Exceeds Free 2:40m limit)`
-                        : `${videoDuration}s video · 720p · Free (${freeRemaining}/${freeLimit} left, max 2:40m)`
+                        ? `${videoDuration}s (Exceeds Free 2:30m limit)`
+                        : `${videoDuration}s video · 720p · Free (${freeRemaining}/${freeLimit} left, max 2:30m)`
                       : `${videoDuration}s video · PAID UNLIMITED`}
               </span>
               {isDone && cues.length > 0 && (
@@ -4802,7 +4973,13 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                   className="flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-xs font-bold text-slate-950 shadow-xs transition-all select-none active:scale-95"
                 >
                   <RotateCcw className="size-3.5 shrink-0" />
-                  <span>{t.newRecapBtn}</span>
+                  <span>
+                    {captionsOnlyDedicated
+                      ? uiLang === 'my'
+                        ? 'ဗီဒီယိုအသစ်'
+                        : 'New Video'
+                      : t.newRecapBtn}
+                  </span>
                 </button>
               </div>
             ) : (
@@ -4825,9 +5002,15 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                       ? freeRemaining <= 0
                         ? `Daily Limit Reached (0/${freeLimit})`
                         : videoDuration > FREE_MAX_DURATION_SEC
-                          ? 'Exceeds 2:40m Free Limit'
-                          : t.generateBtn
-                      : `${t.generateBtn} · UNLIMITED`}
+                          ? 'Exceeds 2:30m Free Limit'
+                          : captionsOnlyDedicated
+                            ? uiLang === 'my'
+                              ? 'စာတန်းထိုး ထုတ်မည်'
+                              : 'Generate Subtitles'
+                            : t.generateBtn
+                      : captionsOnlyDedicated
+                        ? `${uiLang === 'my' ? 'စာတန်းထိုး ထုတ်မည်' : 'Generate Subtitles'} · UNLIMITED`
+                        : `${t.generateBtn} · UNLIMITED`}
                 </span>
               </button>
             )}
@@ -5196,8 +5379,8 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
                   : `Daily Free Mode Limit Reached (${freeLimit} / ${freeLimit})`
                 : limitModalType === 'duration_limit'
                   ? uiLang === 'my'
-                    ? 'Free Mode တွင် 2:40 မိနစ် (160s) အထိသာ ရပါသည်'
-                    : 'Free Mode Limit: Max 2:40 Minutes (160s) per Video'
+                    ? 'Free Mode တွင် 2:30 မိနစ် (150s) အထိသာ ရပါသည်'
+                    : 'Free Mode Limit: Max 2:30 Minutes (150s) per Video'
                   : uiLang === 'my'
                     ? 'PAID MODE ဖွင့်ရန် လိုအပ်ပါသည်'
                     : 'PAID MODE Subscription Required'}
@@ -5206,12 +5389,12 @@ export const FreeRecapStudio: React.FC<FreeRecapStudioProps> = ({
             <p className="mt-2 text-xs leading-relaxed text-stone-500 dark:text-slate-400">
               {limitModalType === 'daily_limit'
                 ? uiLang === 'my'
-                  ? `Free Mode ဖြင့် တစ်ရက်လျှင် 2:40 မိနစ်အောက် ဗီဒီယို ${freeLimit} ပုဒ် ထုတ်ယူနိုင်ပြီး ယနေ့အတွက် ပြည့်သွားပါပြီ။ Credit ဖြတ်ခြင်းမရှိဘဲ UNLIMITED ဆက်လက်ထုတ်ယူရန် PAID MODE Plan ကို ရွေးချယ်ပါ။`
-                  : `You've used all ${freeLimit} Free Mode recaps for today (max 2:40 minutes each). Upgrade to PAID MODE for UNLIMITED recaps with zero credit deduction.`
+                  ? `Free Mode ဖြင့် တစ်ရက်လျှင် 2:30 မိနစ်အောက် ဗီဒီယို ${freeLimit} ပုဒ် ထုတ်ယူနိုင်ပြီး ယနေ့အတွက် ပြည့်သွားပါပြီ။ Credit ဖြတ်ခြင်းမရှိဘဲ UNLIMITED ဆက်လက်ထုတ်ယူရန် PAID MODE Plan ကို ရွေးချယ်ပါ။`
+                  : `You've used all ${freeLimit} Free Mode recaps for today (max 2:30 minutes each). Upgrade to PAID MODE for UNLIMITED recaps with zero credit deduction.`
                 : limitModalType === 'duration_limit'
                   ? uiLang === 'my'
-                    ? `သင်တင်ထားသော ဗီဒီယိုသည် ${formatDuration(videoDuration)} (${videoDuration}s) ရှိပြီး Free Mode ကန့်သတ်ချက် 2:40 မိနစ် (160s) ထက် ကျော်လွန်နေပါသည်။ PAID MODE တွင် Credit ဖြတ်ခြင်းမရှိဘဲ UNLIMITED ဖြင့် FHD 1080p + AI အသံအစုံ ၁၀ မျိုး + ဘာသာစကား ၆ မျိုး ထုတ်ယူနိုင်ပါသည်။`
-                    : `Your video is ${formatDuration(videoDuration)} (${videoDuration}s), which exceeds the 2:40-minute (160s) Free Mode limit. Switch to PAID MODE (UNLIMITED · zero credits) for FHD 1080p, all 10 AI voices, and 6 languages.`
+                    ? `သင်တင်ထားသော ဗီဒီယိုသည် ${formatDuration(videoDuration)} (${videoDuration}s) ရှိပြီး Free Mode ကန့်သတ်ချက် 2:30 မိနစ် (150s) ထက် ကျော်လွန်နေပါသည်။ PAID MODE တွင် Credit ဖြတ်ခြင်းမရှိဘဲ UNLIMITED ဖြင့် FHD 1080p + AI အသံအစုံ ၁၀ မျိုး + ဘာသာစကား ၆ မျိုး ထုတ်ယူနိုင်ပါသည်။`
+                    : `Your video is ${formatDuration(videoDuration)} (${videoDuration}s), which exceeds the 2:30-minute (150s) Free Mode limit. Switch to PAID MODE (UNLIMITED · zero credits) for FHD 1080p, all 10 AI voices, and 6 languages.`
                   : uiLang === 'my'
                     ? `PAID MODE (UNLIMITED) ကို အသုံးပြုရန် Server ဘက်မှ အတည်ပြုထားသော Paid Plan လိုအပ်ပါသည်။ Paid Mode ဖွင့်ပြီးပါက Credit ဖြတ်ခြင်းမရှိဘဲ အကန့်အသတ်မရှိ သုံးနိုင်ပါမည်။`
                     : `PAID MODE (UNLIMITED) requires an active server-verified Paid Plan. Once activated, you get unlimited usage with zero credit deduction.`}

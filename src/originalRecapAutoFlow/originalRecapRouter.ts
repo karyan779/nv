@@ -7,9 +7,11 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { pipeline } from 'stream/promises';
 import {
+  FREE_MAX_DURATION_SEC,
   sanitizeMp4DownloadName,
   type AspectRatioMode,
-  type FramingFitMode
+  type FramingFitMode,
+  type UserPlanTier
 } from '../utils/recapEngine.ts';
 import {
   ORIGINAL_RECAP_FLOW_STAGES,
@@ -18,6 +20,7 @@ import {
   buildOriginalRecapResizeExportPlan,
   resolveFfmpegRenderSpeedProfile,
   resolveOriginalRecapVoiceSpec,
+  sanitizeOriginalRecapInputForTier,
   sanitizeSeriesContinuityContext,
   type FlowStageStatus,
   type OriginalRecapInput,
@@ -275,6 +278,9 @@ export interface OriginalRecapCreditAuthResult {
   name?: string;
   requiredCredits?: number;
   currentCredits?: number;
+  isFreeTier?: boolean;
+  tier?: UserPlanTier;
+  freeRemaining?: number;
   suppressTelegram?: boolean;
 }
 
@@ -303,8 +309,9 @@ export interface OriginalRecapRouterOptions {
     name: string;
     durationSec: number;
     voiceId: string;
+    isFreeTier?: boolean;
     suppressTelegram?: boolean;
-  }) => { deducted: number; remainingCredits: number };
+  }) => { deducted: number; remainingCredits: number; freeRemainingAfter?: number };
   workerAdapters?: OriginalRecapWorkerAdapters;
   autoRenderWorkers?: number;
   /**
@@ -323,6 +330,8 @@ interface OriginalRecapJobBillingMeta {
   billingMode: 'credit' | 'own_key';
   creditsDeducted?: number;
   remainingCredits?: number;
+  isFreeTier?: boolean;
+  freeRemainingAfter?: number;
   storageMode?: 'r2_direct' | 'local_stream';
 }
 
@@ -542,7 +551,7 @@ export function createOriginalRecapRouter(
     }
 
     const billingMode: 'credit' | 'own_key' = body.billingMode === 'credit' ? 'credit' : 'own_key';
-    const voiceId = typeof body.voiceId === 'string' && body.voiceId.trim() ? body.voiceId.trim() : 'Kore';
+    const requestedVoiceId = typeof body.voiceId === 'string' && body.voiceId.trim() ? body.voiceId.trim() : 'Kore';
     const estDurationSec = Math.max(
       10,
       Number(body.sourceDurationSec) || Number(body.targetDurationSec) || 60
@@ -551,20 +560,46 @@ export function createOriginalRecapRouter(
     const { allowAdminPool } = resolveAdminPoolAccess(req);
 
     let creditAuth: OriginalRecapCreditAuthResult | null = null;
-    if (!allowAdminPool && options.authorizeCreditRun) {
-      creditAuth = options.authorizeCreditRun(req, { durationSec: estDurationSec, voiceId });
+    if (options.authorizeCreditRun) {
+      creditAuth = options.authorizeCreditRun(req, { durationSec: estDurationSec, voiceId: requestedVoiceId });
       if (!creditAuth.ok) {
+        const errorCode =
+          creditAuth.status === 429
+            ? 'FREE_DAILY_LIMIT_REACHED'
+            : creditAuth.isFreeTier || creditAuth.status === 403
+              ? 'FREE_DURATION_LIMIT'
+              : 'PRO_MAX_REQUIRED';
         return res.status(creditAuth.status || 403).json({
           ok: false,
-          code: 'PRO_MAX_REQUIRED',
+          code: errorCode,
+          requiredCredits: creditAuth.requiredCredits,
+          currentCredits: creditAuth.currentCredits,
           error:
             creditAuth.error ||
-            'Pro Director Flow ကို Pro Max (45,000 MMK) Plan တွင်သာ အသုံးပြုနိုင်ပါသည်။'
+            'Free Mod ကန့်သတ်ချက် ပြည့်သွားပါပြီ သို့မဟုတ် Plan Upgrade လိုအပ်ပါသည်။'
         });
       }
     }
 
-    const input: OriginalRecapInput = {
+    const isFreeTier = Boolean(!allowAdminPool && (creditAuth?.isFreeTier || creditAuth?.tier === 'free'));
+    if (isFreeTier && estDurationSec > FREE_MAX_DURATION_SEC + 2) {
+      return res.status(403).json({
+        ok: false,
+        code: 'FREE_DURATION_LIMIT',
+        maxDurationSec: FREE_MAX_DURATION_SEC,
+        error: `Free Mod တွင် ဗီဒီယို ၁ ပုဒ်လျှင် အများဆုံး 2:30 မိနစ် (${FREE_MAX_DURATION_SEC}s) အထိသာ ပြုလုပ်နိုင်ပါသည်။`
+      });
+    }
+    if (isFreeTier && r2ObjectKey && !localUploadId && !directVideoInput) {
+      return res.status(403).json({
+        ok: false,
+        code: 'FREE_R2_DISABLED',
+        error: 'Free Mod တွင် Cloudflare R2 အသုံးမပြုဘဲ Server Direct Stream ဖြင့်သာ တင်နိုင်ပါသည်။'
+      });
+    }
+
+    const effectiveR2Key = isFreeTier ? '' : r2ObjectKey;
+    const rawInput: OriginalRecapInput = {
       videoInput: resolvedVideoInput,
       category: body.category || 'Movie / Series',
       customCategory: body.customCategory || '',
@@ -593,7 +628,7 @@ export function createOriginalRecapRouter(
       backgroundMusicVolume:
         typeof body.backgroundMusicVolume === 'number' ? body.backgroundMusicVolume : 0.14,
       sfxVolume: typeof body.sfxVolume === 'number' ? body.sfxVolume : 0.35,
-      voiceId,
+      voiceId: requestedVoiceId,
       subtitlesEnabled: body.subtitlesEnabled !== false,
       useOriginalAudio: Boolean(body.useOriginalAudio),
       bgmInput: typeof body.bgmInput === 'string' ? body.bgmInput.trim() : undefined,
@@ -603,6 +638,8 @@ export function createOriginalRecapRouter(
       editSettings: body.editSettings && typeof body.editSettings === 'object' ? body.editSettings : undefined,
       seriesContinuity: sanitizeSeriesContinuityContext(body.seriesContinuity)
     };
+    const input = sanitizeOriginalRecapInputForTier(rawInput, isFreeTier);
+    const voiceId = input.voiceId || 'male';
 
     const rawHeaderKey = req.headers['x-user-gemini-api-key'];
     const userGeminiApiKey =
@@ -629,18 +666,19 @@ export function createOriginalRecapRouter(
       updatedAt: Date.now(),
       stages: ORIGINAL_RECAP_FLOW_STAGES.map((s) => ({ ...s, status: 'pending' })),
       logs: [
-        `[${new Date().toISOString()}] Started Pro Director Flow (${jobId}) · Mode: ${allowAdminPool ? 'Admin Pool Auto-Rotate' : billingMode === 'credit' ? 'PAID MODE (Unlimited)' : 'Own Key'}${r2ObjectKey ? ' · Cloudflare R2' : ''}${useWorkers ? ' · Workers Enabled' : ''}${input.seriesContinuity ? ` · Series Part ${input.seriesContinuity.partNumber} Continuity` : ''}`
+        `[${new Date().toISOString()}] Started Pro Director Flow (${jobId}) · Mode: ${allowAdminPool ? 'Admin Pool Auto-Rotate' : isFreeTier ? 'Free Mod (2:30m · 5/day)' : billingMode === 'credit' ? 'PAID MODE (Unlimited)' : 'Own Key'}${effectiveR2Key ? ' · Cloudflare R2' : ''}${useWorkers ? ' · Workers Enabled' : ''}${input.seriesContinuity ? ` · Series Part ${input.seriesContinuity.partNumber} Continuity` : ''}`
       ],
       workerProgress: null,
       useWorkers,
       billingMode,
-      storageMode: r2ObjectKey ? 'r2_direct' : 'local_stream'
+      isFreeTier,
+      storageMode: effectiveR2Key ? 'r2_direct' : 'local_stream'
     };
     originalRecapJobs.set(jobId, job);
     persistDirectorJobSnapshot(job);
 
     const customAdapters =
-      r2ObjectKey && options.downloadR2VideoToLocal
+      effectiveR2Key && options.downloadR2VideoToLocal
         ? {
             resolveVideoPath: async () => {
               if (!fs.existsSync(ORIGINAL_RECAP_WORK_DIR)) {
@@ -648,7 +686,7 @@ export function createOriginalRecapRouter(
               }
               const r2DestPath = path.join(ORIGINAL_RECAP_WORK_DIR, `${jobId}_r2_input.mp4`);
               job.logs.push(`[${new Date().toISOString()}] Fetching uploaded video from Cloudflare R2...`);
-              const downloaded = await options.downloadR2VideoToLocal!(r2ObjectKey, r2DestPath);
+              const downloaded = await options.downloadR2VideoToLocal!(effectiveR2Key, r2DestPath);
               if (!downloaded || !fs.existsSync(r2DestPath) || fs.statSync(r2DestPath).size <= 0) {
                 throw new Error('Failed to fetch source video from Cloudflare R2.');
               }
@@ -660,7 +698,7 @@ export function createOriginalRecapRouter(
     const finalizeBillingOnSuccess = (result: OriginalRecapResult) => {
       if (
         result.success &&
-        billingMode === 'credit' &&
+        (billingMode === 'credit' || isFreeTier) &&
         creditAuth?.ok &&
         creditAuth.userId &&
         creditAuth.email &&
@@ -673,12 +711,18 @@ export function createOriginalRecapRouter(
             name: creditAuth.name || '',
             durationSec: estDurationSec,
             voiceId,
+            isFreeTier,
             suppressTelegram: creditAuth.suppressTelegram
           });
           job.creditsDeducted = 0;
           job.remainingCredits = chargeRes.remainingCredits;
+          if (typeof chargeRes.freeRemainingAfter === 'number') {
+            job.freeRemainingAfter = chargeRes.freeRemainingAfter;
+          }
           job.logs.push(
-            `[${new Date().toISOString()}] PAID MODE (Unlimited): completed with 0 credit deduction`
+            isFreeTier
+              ? `[${new Date().toISOString()}] FREE MOD: completed (remaining today: ${chargeRes.freeRemainingAfter ?? 'updated'})`
+              : `[${new Date().toISOString()}] PAID MODE (Unlimited): completed with 0 credit deduction`
           );
         } catch (chargeErr) {
           job.logs.push(
@@ -949,6 +993,8 @@ export function createOriginalRecapRouter(
       outputVideoUrl: job.outputVideoUrl,
       creditsDeducted: job.creditsDeducted,
       remainingCredits: job.remainingCredits,
+      isFreeTier: job.isFreeTier,
+      freeRemainingAfter: job.freeRemainingAfter,
       storageMode: job.storageMode,
       result: job.result,
       error: job.error

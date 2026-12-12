@@ -40,6 +40,8 @@ import {
 } from 'lucide-react';
 import {
   CREDIT_PLANS,
+  FREE_DAILY_VIDEO_LIMIT,
+  FREE_MAX_DURATION_SEC,
   TARGET_LANGUAGES,
   VOICE_OPTIONS,
   exportCuesToSrt,
@@ -51,6 +53,8 @@ import {
   normalizePlanIdToTier,
   isOwnerAdminEmail,
   getMaxGeminiApiKeysForTier,
+  getUserGeminiKeysPayload,
+  isDurationAllowedForTier,
   loadSavedApiEngineConfig,
   buildCinematicTranslateSystemPrompt,
   isTransientPollHttpStatus,
@@ -180,15 +184,34 @@ export const SttStudioView: React.FC<{
   proCredits: number;
   isPaidMode?: boolean;
   activePlanId: CreditPlanId | 'free';
+  isFreeTier?: boolean;
+  freeRemaining?: number;
+  freeLimit?: number;
   onDeductCredits: (
     amount: number,
-    serverDeductedInfo?: { serverDeducted?: boolean; remainingCredits?: number }
+    serverDeductedInfo?: {
+      serverDeducted?: boolean;
+      remainingCredits?: number;
+      freeRemaining?: number;
+      isFreeMode?: boolean;
+    }
   ) => void;
   onNavigateToWallet: () => void;
-}> = ({ uiLang, proCredits, isPaidMode, activePlanId, onDeductCredits, onNavigateToWallet }) => {
+}> = ({
+  uiLang,
+  proCredits,
+  isPaidMode,
+  activePlanId,
+  isFreeTier = false,
+  freeRemaining = FREE_DAILY_VIDEO_LIMIT,
+  freeLimit = FREE_DAILY_VIDEO_LIMIT,
+  onDeductCredits,
+  onNavigateToWallet
+}) => {
   const effectivePaidMode = Boolean(
-    isPaidMode || proCredits > 0 || (activePlanId && activePlanId !== 'free')
+    !isFreeTier && (isPaidMode || proCredits > 0 || (activePlanId && activePlanId !== 'free'))
   );
+  const effectiveFreeMode = !effectivePaidMode;
   const sttFileInputRef = useRef<HTMLInputElement | null>(null);
   const sttFileRef = useRef<File | null>(null);
   const [fileName, setFileName] = useState<string>('');
@@ -196,7 +219,7 @@ export const SttStudioView: React.FC<{
   const [durationSec, setDurationSec] = useState<number>(60);
   const [sttMode, setSttMode] = useState<'transcribe' | 'translate'>('translate');
   const [targetLang, setTargetLang] = useState<TargetLanguageCode>('my');
-  const [speakerDiarization, setSpeakerDiarization] = useState<boolean>(true);
+  const [speakerDiarization, setSpeakerDiarization] = useState<boolean>(!effectiveFreeMode);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [sttProgress, setSttProgress] = useState<number>(0);
   const [sttStatusMsg, setSttStatusMsg] = useState<string>('');
@@ -247,10 +270,25 @@ export const SttStudioView: React.FC<{
       );
       return;
     }
-    if (!effectivePaidMode) {
-      playUiSound('blocked');
-      onNavigateToWallet();
-      return;
+    if (effectiveFreeMode) {
+      if (freeRemaining <= 0) {
+        playUiSound('blocked');
+        setSttErrorMsg(
+          uiLang === 'my'
+            ? `Free Mode တွင် ယနေ့ ဗီဒီယို ${freeLimit} ပုဒ် ပြည့်သွားပါပြီ။ Paid Mode ဖွင့်ပြီး အကန့်အသတ်မရှိ သုံးနိုင်ပါသည်။`
+            : `Daily Free limit (${freeLimit}/${freeLimit}) reached. Upgrade to Paid Mode for unlimited access.`
+        );
+        return;
+      }
+      if (!isDurationAllowedForTier(durationSec, effectiveFreeMode ? 'free' : 'pro')) {
+        playUiSound('blocked');
+        setSttErrorMsg(
+          uiLang === 'my'
+            ? `Free Mode တွင် ဗီဒီယို အရှည် ${formatDuration(FREE_MAX_DURATION_SEC)} ထက် မကျော်ရပါ (${formatDuration(durationSec)})။`
+            : `Free Mode supports media up to ${formatDuration(FREE_MAX_DURATION_SEC)} (${formatDuration(durationSec)} uploaded).`
+        );
+        return;
+      }
     }
 
     playUiSound('tap');
@@ -260,6 +298,10 @@ export const SttStudioView: React.FC<{
 
     try {
       const savedEngineCfg = loadSavedApiEngineConfig();
+      const geminiPayload = getUserGeminiKeysPayload(effectiveFreeMode ? 2 : 10);
+      const effectiveTargetLang: TargetLanguageCode = effectiveFreeMode ? 'my' : targetLang;
+      const effectiveDiarization = effectiveFreeMode ? false : speakerDiarization;
+
       const uploadRes = await uploadVideoDirect(
         sttFileRef.current,
         (pct, detail) => {
@@ -267,17 +309,17 @@ export const SttStudioView: React.FC<{
           setSttStatusMsg(detail || 'Uploading media...');
         },
         'recap',
-        true
+        !effectiveFreeMode
       );
 
       setSttProgress(38);
       setSttStatusMsg('Extracting speech audio...');
 
       const systemPrompt = buildCinematicTranslateSystemPrompt({
-        targetLanguage: targetLang,
+        targetLanguage: effectiveTargetLang,
         translateAudio: 'captions-only',
         sttMode,
-        speakerDiarization
+        speakerDiarization: effectiveDiarization
       });
 
       const res = await fetch('/api/recap/free/generate-assets', {
@@ -285,19 +327,22 @@ export const SttStudioView: React.FC<{
         headers: { 'Content-Type': 'application/json', ...getClientAuthHeaders() },
         body: JSON.stringify({
           asyncMode: true,
-          isFreeMode: false,
+          isFreeMode: effectiveFreeMode,
           isSttOnly: true,
           sttMode,
-          speakerDiarization,
+          speakerDiarization: effectiveDiarization,
           durationSec,
+          videoDurationSec: durationSec,
           mode: 'translate',
           translateAudio: 'captions-only',
-          targetLanguage: targetLang,
+          targetLanguage: effectiveTargetLang,
           customPrompt: systemPrompt,
           r2ObjectKey: uploadRes.r2ObjectKey,
           localUploadId: uploadRes.localUploadId,
           scriptModel: savedEngineCfg.scriptModel,
           sttModel: savedEngineCfg.sttModel,
+          userGeminiApiKey: geminiPayload.userGeminiApiKey,
+          userGeminiApiKeys: geminiPayload.userGeminiApiKeys,
           title: fileName
         })
       });
@@ -395,7 +440,10 @@ export const SttStudioView: React.FC<{
         onDeductCredits(0, {
           serverDeducted: Boolean(data.server_deducted),
           remainingCredits:
-            typeof data.remaining_credits === 'number' ? data.remaining_credits : undefined
+            typeof data.remaining_credits === 'number' ? data.remaining_credits : undefined,
+          freeRemaining:
+            typeof data.remaining_free_videos === 'number' ? data.remaining_free_videos : undefined,
+          isFreeMode: effectiveFreeMode
         });
         playUiSound('success');
       } else {
@@ -478,19 +526,19 @@ export const SttStudioView: React.FC<{
         <div className="flex items-center gap-2.5 shrink-0">
           <div className="rounded-xl border border-stone-200 dark:border-slate-800 bg-[#FAF8F4] dark:bg-[#151C26] px-3.5 py-2 text-right">
             <span className="block text-[10px] text-stone-400 dark:text-slate-500">
-              {effectivePaidMode ? 'PAID MODE · UNLIMITED' : 'PAID MODE ONLY'}
+              {effectivePaidMode ? 'PAID MODE · UNLIMITED' : `FREE MODE · MAX 2:30m`}
             </span>
             <span className="text-xs font-mono font-bold text-amber-600 dark:text-amber-400 tabular-nums">
               {effectivePaidMode
                 ? `♾️ Unlimited (${formatDuration(durationSec)})`
-                : `Upgrade Paid Mode (${formatDuration(durationSec)})`}
+                : `${freeRemaining}/${freeLimit} left · ${formatDuration(durationSec)}`}
             </span>
           </div>
           <button
             type="button"
             data-testid="run-stt-btn"
             onClick={handleRunStt}
-            disabled={isProcessing}
+            disabled={isProcessing || (effectiveFreeMode && freeRemaining <= 0)}
             className="inline-flex items-center gap-2 rounded-xl bg-amber-500 hover:bg-amber-400 px-5 py-3 text-xs font-bold text-slate-950 transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap"
           >
             {isProcessing ? (
@@ -505,10 +553,10 @@ export const SttStudioView: React.FC<{
                   {uiLang === 'my'
                     ? effectivePaidMode
                       ? 'စာတန်းထိုး ထုတ်မည် (UNLIMITED)'
-                      : 'Paid Mode ဖွင့်ပြီး ထုတ်မည်'
+                      : 'စာတန်းထိုး ထုတ်မည် (Free)'
                     : effectivePaidMode
                       ? 'Generate Subtitles (Unlimited)'
-                      : 'Unlock Paid Mode'}
+                      : 'Generate Subtitles (Free)'}
                 </span>
               </>
             )}
@@ -519,10 +567,21 @@ export const SttStudioView: React.FC<{
       {sttErrorMsg && (
         <div
           data-testid="stt-error-banner"
-          className="flex items-start gap-2.5 rounded-2xl border border-red-500/35 bg-red-500/10 p-4 text-xs font-medium text-red-700 dark:text-red-300"
+          className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-red-500/35 bg-red-500/10 p-4 text-xs font-medium text-red-700 dark:text-red-300"
         >
-          <AlertTriangle className="size-4 shrink-0 mt-0.5 text-red-500" />
-          <span className="flex-1">{sttErrorMsg}</span>
+          <div className="flex items-start gap-2.5 flex-1">
+            <AlertTriangle className="size-4 shrink-0 mt-0.5 text-red-500" />
+            <span>{sttErrorMsg}</span>
+          </div>
+          {effectiveFreeMode && (
+            <button
+              type="button"
+              onClick={onNavigateToWallet}
+              className="rounded-xl bg-amber-500 hover:bg-amber-400 px-3 py-1.5 text-[11px] font-bold text-slate-950 cursor-pointer shrink-0"
+            >
+              {uiLang === 'my' ? 'Paid Mode ဖွင့်မည်' : 'Upgrade Paid Mode'}
+            </button>
+          )}
         </div>
       )}
 
@@ -636,42 +695,54 @@ export const SttStudioView: React.FC<{
 
             <div className="space-y-1.5">
               <label className="block text-xs font-semibold text-stone-700 dark:text-slate-300">
-                Target Subtitle Language
+                Target Subtitle Language {effectiveFreeMode ? '(Burmese Only · Free)' : ''}
               </label>
               <select
-                value={targetLang}
+                value={effectiveFreeMode ? 'my' : targetLang}
                 onChange={(e) => {
+                  if (effectiveFreeMode && e.target.value !== 'my') {
+                    playUiSound('blocked');
+                    return;
+                  }
                   playUiSound('select');
                   setTargetLang(e.target.value as TargetLanguageCode);
                 }}
                 className="h-10 w-full rounded-xl border border-stone-200 dark:border-slate-700/80 bg-[#FAF8F4] dark:bg-[#151C26] px-3 text-xs text-stone-900 dark:text-slate-100 outline-none focus:border-amber-500"
               >
-                {TARGET_LANGUAGES.map((l) => (
-                  <option key={l.code} value={l.code}>
-                    {l.flag} {l.labelEn} ({l.labelMy})
-                  </option>
-                ))}
+                {TARGET_LANGUAGES.map((l) => {
+                  const locked = effectiveFreeMode && l.code !== 'my';
+                  return (
+                    <option key={l.code} value={l.code} disabled={locked}>
+                      {l.flag} {l.labelEn} ({l.labelMy}) {locked ? '· 🔒 Paid' : ''}
+                    </option>
+                  );
+                })}
               </select>
             </div>
 
             <div className="flex items-center justify-between pt-2 border-t border-stone-200/70 dark:border-slate-800/80">
               <div>
-                <p className="text-xs font-semibold text-stone-900 dark:text-slate-100">
-                  Multi-Speaker Diarization
+                <p className="flex items-center gap-1.5 text-xs font-semibold text-stone-900 dark:text-slate-100">
+                  <span>Multi-Speaker Diarization</span>
+                  {effectiveFreeMode && <Lock className="size-3 text-amber-500" />}
                 </p>
                 <p className="text-[10px] text-stone-500 dark:text-slate-400">
-                  Detect speaker turns (Included in Creator Pro & Pro Max)
+                  {effectiveFreeMode
+                    ? '🔒 Paid Plan only (Creator Pro & Pro Max)'
+                    : 'Detect speaker turns (Included in Creator Pro & Pro Max)'}
                 </p>
               </div>
               <input
                 type="checkbox"
                 aria-label="Multi-Speaker Diarization"
-                checked={speakerDiarization}
+                disabled={effectiveFreeMode}
+                checked={!effectiveFreeMode && speakerDiarization}
                 onChange={(e) => {
+                  if (effectiveFreeMode) return;
                   playUiSound('toggleOn');
                   setSpeakerDiarization(e.target.checked);
                 }}
-                className="size-4 accent-amber-500 cursor-pointer"
+                className="size-4 accent-amber-500 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               />
             </div>
           </div>
@@ -829,7 +900,7 @@ export const WalletView: React.FC<{
           <h2 className="text-xl font-extrabold text-stone-900 dark:text-slate-100 mt-0.5 tabular-nums">
             {effectivePaidMode
               ? '💎 PAID MODE · UNLIMITED (Credit ဖြတ်ခြင်းမရှိ · အကန့်အသတ်မရှိ)'
-              : '🆓 FREE MODE (တစ်ရက် ၅ ပုဒ် · Max 2:40m)'}
+              : '🆓 FREE MODE (Mode အားလုံး · တစ်ရက် ၅ ပုဒ် · Max 2:30m)'}
           </h2>
           <p className="text-xs text-stone-500 dark:text-slate-400 mt-0.5">
             {effectivePaidMode
@@ -995,7 +1066,7 @@ export const WalletView: React.FC<{
                   <li className="flex items-start gap-2">
                     <Check className="size-4 text-teal-500 shrink-0 mt-0.5" />
                     <span>
-                      Free Recap Studio: <strong>5 ပုဒ်/ရက်</strong> · <strong>2:40 မိနစ်</strong> ထိ (720p HD)
+                      Studio Mode အားလုံး: <strong>5 ပုဒ်/ရက်</strong> · <strong>2:30 မိနစ်</strong> ထိ (720p HD)
                     </span>
                   </li>
                   <li className="flex items-start gap-2">
@@ -1006,16 +1077,16 @@ export const WalletView: React.FC<{
                   </li>
                   <li className="flex items-start gap-2">
                     <Check className="size-4 text-teal-500 shrink-0 mt-0.5" />
-                    <span>AI Voice အခြေခံ ၂ မျိုး + Yati Round Font</span>
+                    <span>Free AI Voice 12 မျိုး + Yati Round Font + Anti-Copyright အခြေခံ</span>
                   </li>
                 </ul>
 
                 <div className="pt-2.5 border-t border-teal-500/20 space-y-1">
                   <p className="text-[11px] font-bold text-stone-500 dark:text-slate-400">
-                    🔒 Lock ချထားသော Feature များ:
+                    🔒 Lock ချထားသော Paid Feature များ:
                   </p>
                   <p className="text-[11px] text-stone-500 dark:text-slate-400 leading-relaxed">
-                    Paid Mode Studio (1080p) · မြန်မာစာတန်းထိုး သီးသန့် (Captions Only) · Dub Video — RECAP LONG · Pro Director Flow · Pro AI Voices 8 မျိုး · API Key 5–10 ခု
+                    1080p FHD · Pro AI Voices (8) · Brand Watermark &amp; Circular Logo · Intro Thumbnail &amp; Paid Cover · Timed Overlays · Dynamic Zoom · Multi-Part Series · Unlimited Duration · Cloudflare R2 · API Key 5–10 ခု
                   </p>
                 </div>
               </div>
@@ -1266,10 +1337,10 @@ export const WalletView: React.FC<{
                 1. FREE MOD (0 MMK)
               </p>
               <ul className="space-y-1 text-stone-600 dark:text-slate-300">
-                <li>• Free Recap: <strong>5 ပုဒ်/ရက်</strong> · အများဆုံး <strong>2:40 မိနစ်</strong></li>
+                <li>• Mode အားလုံး: <strong>5 ပုဒ်/ရက်</strong> · အများဆုံး <strong>2:30 မိနစ်</strong></li>
                 <li>• Gemini API Key: <strong>2 ခုထိ</strong> Auto-Rotate</li>
-                <li>• 720p HD · AI Voice အခြေခံ ၂ မျိုး</li>
-                <li>• 🔒 Dub Video, Captions Only, Pro Director Lock ချထားသည်</li>
+                <li>• 720p HD · Free AI Voice 12 မျိုး · Yati Round Font</li>
+                <li>• 🔒 1080p, Pro Voices, Brand/Logo, Thumbnail, Timed FX, Unlimited Duration Lock</li>
               </ul>
             </div>
 
@@ -2905,7 +2976,7 @@ export const LandingView: React.FC<{
         <nav className="hidden md:flex items-center gap-6 text-xs font-medium text-slate-400">
           <button
             type="button"
-            onClick={() => onNavigate('/app/free-recap')}
+            onClick={() => onNavigate('/app')}
             className="hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             Recap Studio

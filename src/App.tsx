@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from 'react';
-import { Lock, Crown, ArrowRight } from 'lucide-react';
 import {
   INITIAL_HISTORY_JOBS,
   FREE_DAILY_VIDEO_LIMIT,
@@ -111,19 +110,21 @@ export default function App() {
   const [signInModalMode, setSignInModalMode] = useState<'signin' | 'signup'>('signup');
   const [banNoticeMsg, setBanNoticeMsg] = useState<string>('');
 
-  // Default directly to /app/free-recap with ?tab=history or ?tab=settings support
+  // Default directly to unified /app (Pro Mod Studio with Free/Paid tier locks)
   const [currentRoute, setCurrentRoute] = useState<AppRoute>(() => {
     const p = window.location.pathname;
     const initialUser = readInitialPersistedSession().user;
     if (shouldAutoRedirectAuthenticatedRoot(p, Boolean(initialUser))) {
-      return '/app/free-recap';
+      return '/app';
     }
-    if (p === '/app/long-form' || p === '/stt') {
-      return '/app/captions-only';
+    if (p === '/app/free-recap') {
+      return '/app';
     }
     if (
       p === '/app' ||
       p === '/app/captions-only' ||
+      p === '/app/long-form' ||
+      p === '/stt' ||
       p === '/app/original-recap' ||
       p === '/app/dub-video-recap' ||
       p === '/history' ||
@@ -134,7 +135,7 @@ export default function App() {
     ) {
       return p as AppRoute;
     }
-    return '/app/free-recap';
+    return '/app';
   });
 
   const [inspectorTab, setInspectorTab] = useState<RightInspectorTab>(() => {
@@ -146,7 +147,7 @@ export default function App() {
 
   const [historyJobs, setHistoryJobs] = useState<RecapJobRecord[]>(INITIAL_HISTORY_JOBS);
 
-  // Free Mode: strictly 5 videos per day (max 2:40 minutes per video)
+  // Free Mode: strictly 5 videos per day (max 2:30 minutes per video, shared across all modes)
   const [freeRemaining, setFreeRemaining] = useState<number>(FREE_DAILY_VIDEO_LIMIT);
   // Paid Mode (Unlimited): strictly verified by server (/api/user/credits)
   const [isPaidMode, setIsPaidMode] = useState<boolean>(false);
@@ -157,11 +158,14 @@ export default function App() {
   const userEmail = authUser?.email || '';
   const userName = authUser?.name || '';
 
-  // Keep browser URL bar in sync if root `/` auto-redirected to `/app/free-recap` for an already signed-in user
+  // Keep browser URL bar in sync on `/app` when signed-in users open `/` or legacy `/app/free-recap`
   useEffect(() => {
-    if (authUser && shouldAutoRedirectAuthenticatedRoot(window.location.pathname, true)) {
-      setCurrentRoute('/app/free-recap');
-      window.history.replaceState({}, '', `/app/free-recap?tab=${inspectorTab}`);
+    if (
+      (authUser && shouldAutoRedirectAuthenticatedRoot(window.location.pathname, true)) ||
+      window.location.pathname === '/app/free-recap'
+    ) {
+      setCurrentRoute('/app');
+      window.history.replaceState({}, '', `/app?tab=${inspectorTab}`);
     }
   }, [authUser, inspectorTab]);
 
@@ -410,7 +414,7 @@ export default function App() {
     setAuthUser(nextUser);
     setSignInModalOpen(false);
     if (currentRoute === '/') {
-      handleNavigate('/app/free-recap', 'settings');
+      handleNavigate('/app', 'settings');
     }
   };
 
@@ -444,24 +448,37 @@ export default function App() {
   const handleSaveJob = (
     newJob: RecapJobRecord,
     _creditCostUsed = 0,
-    serverDeductedInfo?: { serverDeducted?: boolean; remainingCredits?: number }
+    serverDeductedInfo?: {
+      serverDeducted?: boolean;
+      remainingCredits?: number;
+      isFreeMode?: boolean;
+      freeRemaining?: number;
+    }
   ) => {
     setHistoryJobs((prev) => [newJob, ...prev]);
-    if (currentRoute === '/app/free-recap') {
-      setFreeRemaining((prev) => Math.max(0, prev - 1));
-      if (activeUserId) {
-        fetch('/api/user/free-usage', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...getClientAuthHeaders() },
-          body: JSON.stringify({ userId: activeUserId })
-        })
-          .then((r) => r.json())
-          .then((d) => {
-            if (d?.ok && typeof d.freeRemaining === 'number') {
-              setFreeRemaining(d.freeRemaining);
-            }
+    if (typeof serverDeductedInfo?.freeRemaining === 'number') {
+      setFreeRemaining(serverDeductedInfo.freeRemaining);
+    }
+    const isFreeRun =
+      Boolean(serverDeductedInfo?.isFreeMode) ||
+      (!isPaidMode && !isOwnerAdminEmail(userEmail));
+    if (isFreeRun) {
+      if (!serverDeductedInfo?.serverDeducted) {
+        setFreeRemaining((prev) => Math.max(0, prev - 1));
+        if (activeUserId) {
+          fetch('/api/user/free-usage', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...getClientAuthHeaders() },
+            body: JSON.stringify({ userId: activeUserId })
           })
-          .catch(() => {});
+            .then((r) => r.json())
+            .then((d) => {
+              if (d?.ok && typeof d.freeRemaining === 'number') {
+                setFreeRemaining(d.freeRemaining);
+              }
+            })
+            .catch(() => {});
+        }
       }
     } else if (activeUserId && !serverDeductedInfo?.serverDeducted) {
       // Paid Mode is UNLIMITED (0 credit deduction) — notify server only for usage logging
@@ -562,80 +579,17 @@ export default function App() {
         {(() => {
           const isAdminUser = isOwnerAdminEmail(userEmail);
           const userTier = normalizePlanIdToTier(activePlanId, isPaidMode || proCredits > 0, userEmail);
-          const renderTierLockGate = (opts: {
-            requiredTier: 'pro' | 'pro-max';
-            titleMy: string;
-            titleEn: string;
-            descMy: string;
-            descEn: string;
-            highlightsMy: string[];
-          }) => {
-            const isMaxOnly = opts.requiredTier === 'pro-max';
-            return (
-              <div className="flex h-full w-full items-center justify-center overflow-y-auto p-4 sm:p-8">
-                <div className="w-full max-w-lg rounded-3xl border border-amber-500/35 bg-white dark:bg-[#111720] p-6 sm:p-8 shadow-xl space-y-5 text-center">
-                  <div className="mx-auto flex size-14 items-center justify-center rounded-2xl bg-amber-500/15 text-amber-500 ring-1 ring-amber-500/30">
-                    {isMaxOnly ? <Crown className="size-7" /> : <Lock className="size-7" />}
-                  </div>
-                  <div className="space-y-1.5">
-                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-3 py-1 text-[11px] font-extrabold uppercase tracking-wide text-amber-600 dark:text-amber-400">
-                      {isMaxOnly ? '🔒 PRO MAX (45,000 MMK)' : '🔒 PRO (25,000 MMK) & PRO MAX (45,000 MMK)'}
-                    </span>
-                    <h2 className="text-xl font-extrabold text-stone-900 dark:text-white pt-1">
-                      {uiLang === 'my' ? opts.titleMy : opts.titleEn}
-                    </h2>
-                    <p className="text-xs sm:text-sm text-stone-600 dark:text-slate-300 leading-relaxed">
-                      {uiLang === 'my' ? opts.descMy : opts.descEn}
-                    </p>
-                  </div>
-                  <div className="rounded-2xl border border-stone-200/80 dark:border-slate-800 bg-[#FAF8F4] dark:bg-[#151C26] p-4 text-left space-y-2 text-xs text-stone-700 dark:text-slate-300">
-                    {opts.highlightsMy.map((item) => (
-                      <div key={item} className="flex items-start gap-2">
-                        <span className="text-amber-500 font-bold">✓</span>
-                        <span>{item}</span>
-                      </div>
-                    ))}
-                  </div>
-                  <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => handleNavigate('/wallet')}
-                      className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-amber-500 hover:bg-amber-400 px-6 text-xs font-extrabold text-slate-950 transition-colors cursor-pointer"
-                    >
-                      <Crown className="size-4" />
-                      <span>
-                        {isMaxOnly
-                          ? uiLang === 'my'
-                            ? 'Pro Max (45,000 MMK) ဝယ်ယူမည်'
-                            : 'Upgrade to Pro Max (45,000 MMK)'
-                          : uiLang === 'my'
-                            ? 'Pro / Pro Max Plan ကြည့်မည်'
-                            : 'View Pro & Pro Max Plans'}
-                      </span>
-                      <ArrowRight className="size-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleNavigate('/app/free-recap')}
-                      className="inline-flex h-11 items-center justify-center rounded-xl border border-stone-200 dark:border-slate-700 px-4 text-xs font-semibold text-stone-700 dark:text-slate-300 hover:bg-stone-100 dark:hover:bg-slate-800 cursor-pointer"
-                    >
-                      {uiLang === 'my' ? 'Free Recap သို့ ပြန်သွားမည်' : 'Back to Free Recap'}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            );
-          };
+          const isEffectiveFreeUser = userTier === 'free' && !isAdminUser;
 
           return (
             <>
               {(currentRoute === '/app/free-recap' || currentRoute === '/app') && (
                 <FreeRecapStudio
-                  key={currentRoute}
+                  key="/app"
                   userId={activeUserId}
                   userEmail={userEmail}
                   activePlanId={activePlanId}
-                  isFreeTier={currentRoute === '/app/free-recap'}
+                  isFreeTier={isEffectiveFreeUser}
                   uiLang={uiLang}
                   activeTab={inspectorTab}
                   onChangeTab={handleTabChange}
@@ -647,115 +601,106 @@ export default function App() {
                   proCredits={proCredits}
                   isPaidMode={isPaidMode || isAdminUser}
                   onNavigateToWallet={() => handleNavigate('/wallet')}
-                  onNavigateToProStudio={() => handleNavigate('/app', 'settings')}
-                  onNavigateToFreeStudio={() => handleNavigate('/app/free-recap', 'settings')}
+                  onNavigateToProStudio={() => handleNavigate('/wallet')}
+                  onNavigateToFreeStudio={() => handleNavigate('/app', 'settings')}
                 />
               )}
 
-              {currentRoute === '/app/captions-only' &&
-                (userTier === 'free' && !isAdminUser ? (
-                  renderTierLockGate({
-                    requiredTier: 'pro',
-                    titleMy: 'မြန်မာစာတန်းထိုး သီးသန့် (AI Voice မပါ)',
-                    titleEn: 'Translate · Captions Only (No AI Voice)',
-                    descMy:
-                      'ဗီဒီယို မူရင်းအသံအတိုင်းထားပြီး AI Voice မပါဘဲ မြန်မာစာတန်းထိုး သီးသန့်ထုတ်ယူသည့် စနစ်ကို Pro Plan (25,000 MMK) နှင့် Pro Max (45,000 MMK) တွင် ဖွင့်ပေးထားပါသည်။',
-                    descEn:
-                      'Translate · Captions Only (Original audio + Burmese subtitles with zero AI voice) is unlocked in Pro Plan (25,000 MMK) and Pro Max (45,000 MMK).',
-                    highlightsMy: [
-                      'AI Voice မပါ · ဗီဒီယို မူရင်းအသံအတိုင်း မြန်မာစာတန်းထိုး သီးသန့်ထုတ်ပေးသည်',
-                      '1080p Full HD Burn-in Video + .SRT / .VTT စာတန်းထိုးဖိုင် ထုတ်ယူနိုင်သည်',
-                      'Pro Plan (25,000 MMK) — Gemini API Key 5 ခု · Pro Max (45,000 MMK) — 10 ခု'
-                    ]
-                  })
-                ) : (
-                  <FreeRecapStudio
-                    key="/app/captions-only"
-                    userId={activeUserId}
-                    userEmail={userEmail}
-                    activePlanId={activePlanId}
-                    isFreeTier={false}
-                    initialMode="translate"
-                    initialTranslateAudio="captions-only"
-                    captionsOnlyDedicated={true}
-                    uiLang={uiLang}
-                    activeTab={inspectorTab}
-                    onChangeTab={handleTabChange}
-                    historyJobs={historyJobs}
-                    onSaveJob={handleSaveJob}
-                    onDeleteJob={handleDeleteJob}
-                    freeRemaining={freeRemaining}
-                    freeLimit={FREE_DAILY_VIDEO_LIMIT}
-                    proCredits={proCredits}
-                    isPaidMode={isPaidMode || isAdminUser}
-                    onNavigateToWallet={() => handleNavigate('/wallet')}
-                    onNavigateToProStudio={() => handleNavigate('/app', 'settings')}
-                    onNavigateToFreeStudio={() => handleNavigate('/app/free-recap', 'settings')}
-                  />
-                ))}
+              {currentRoute === '/app/captions-only' && (
+                <FreeRecapStudio
+                  key="/app/captions-only"
+                  userId={activeUserId}
+                  userEmail={userEmail}
+                  activePlanId={activePlanId}
+                  isFreeTier={isEffectiveFreeUser}
+                  initialMode="translate"
+                  initialTranslateAudio="captions-only"
+                  captionsOnlyDedicated={true}
+                  uiLang={uiLang}
+                  activeTab={inspectorTab}
+                  onChangeTab={handleTabChange}
+                  historyJobs={historyJobs}
+                  onSaveJob={handleSaveJob}
+                  onDeleteJob={handleDeleteJob}
+                  freeRemaining={freeRemaining}
+                  freeLimit={FREE_DAILY_VIDEO_LIMIT}
+                  proCredits={proCredits}
+                  isPaidMode={isPaidMode || isAdminUser}
+                  onNavigateToWallet={() => handleNavigate('/wallet')}
+                  onNavigateToProStudio={() => handleNavigate('/wallet')}
+                  onNavigateToFreeStudio={() => handleNavigate('/app', 'settings')}
+                />
+              )}
 
-              {currentRoute === '/app/long-form' && <LongFormStudio uiLang={uiLang} />}
+              {currentRoute === '/app/long-form' && (
+                <LongFormStudio
+                  uiLang={uiLang}
+                  isFreeTier={isEffectiveFreeUser}
+                  freeRemaining={freeRemaining}
+                  freeLimit={FREE_DAILY_VIDEO_LIMIT}
+                  onFreeUsageConsumed={(rem) => {
+                    if (typeof rem === 'number') setFreeRemaining(rem);
+                  }}
+                  onNavigateToWallet={() => handleNavigate('/wallet')}
+                />
+              )}
 
-              {currentRoute === '/app/original-recap' &&
-                (userTier !== 'pro-max' && !isAdminUser ? (
-                  renderTierLockGate({
-                    requiredTier: 'pro-max',
-                    titleMy: 'Pro Director Flow · Pro Max သီးသန့် Feature',
-                    titleEn: 'Pro Director Flow · Pro Max Exclusive',
-                    descMy:
-                      'Multi-Part Series (Part 1 → Part 2...) Pro Director Auto-Flow သည် Pro Max (45,000 MMK) အသုံးပြုသူများအတွက်သာ ဖွင့်ပေးထားပါသည်။',
-                    descEn:
-                      'Multi-Part Series Pro Director Flow is exclusively unlocked on the Pro Max plan (45,000 MMK).',
-                    highlightsMy: [
-                      'Pro Director Flow (Part 1 → Part 2 Series Continuity) အကုန်ပွင့်သည်',
-                      'Dub Video — RECAP LONG ဗီဒီယို စဆုံး (7 မိနစ်ကန့်သတ်ချက်မရှိ Unlimited)',
-                      'Gemini API Key 10 ခုထိ ထည့်သွင်းပြီး Limit ပြည့်တိုင်း အော်တိုလှည့်သုံးနိုင်သည်'
-                    ]
-                  })
-                ) : (
-                  <OriginalRecapAutoFlowView uiLang={uiLang} />
-                ))}
+              {currentRoute === '/app/original-recap' && (
+                <OriginalRecapAutoFlowView
+                  uiLang={uiLang}
+                  userTier={userTier}
+                  isOwnerAdmin={isAdminUser}
+                  freeRemaining={freeRemaining}
+                  freeLimit={FREE_DAILY_VIDEO_LIMIT}
+                  onFreeUsageConsumed={(rem) => {
+                    if (typeof rem === 'number') setFreeRemaining(rem);
+                  }}
+                  onNavigateToWallet={() => handleNavigate('/wallet')}
+                />
+              )}
 
-              {currentRoute === '/app/dub-video-recap' &&
-                (userTier === 'free' && !isAdminUser ? (
-                  renderTierLockGate({
-                    requiredTier: 'pro',
-                    titleMy: 'Dub Video — RECAP LONG ကို Pro / Pro Max တွင် ဖွင့်ထားသည်',
-                    titleEn: 'Dub Video — RECAP LONG (Pro & Pro Max)',
-                    descMy:
-                      'Free Mod တွင် Dub Video — RECAP LONG ကို Lock ချထားပါသည်။ Pro Plan (25,000 MMK) တွင် 7 မိနစ်ထိ လုပ်နိုင်ပြီး Pro Max (45,000 MMK) တွင် Video စဆုံး အကန့်အသတ်မရှိ လုပ်နိုင်ပါသည်။',
-                    descEn:
-                      'Dub Video — RECAP LONG is locked on Free Mod. Pro Plan (25,000 MMK) supports up to 7 minutes per video, and Pro Max (45,000 MMK) unlocks full-length videos start to finish.',
-                    highlightsMy: [
-                      '⭐ Pro Plan (25,000 MMK): Dub Video — RECAP LONG 7 မိနစ်ထိ + API Key 5 ခု',
-                      '👑 Pro Max (45,000 MMK): Dub Video — RECAP LONG Video စဆုံး Unlimited + API Key 10 ခု',
-                      '⚡ AUTO MOD + AI Voice 20 မျိုး (12 Free + 8 Paid Studio Voices)'
-                    ]
-                  })
-                ) : (
-                  <DubVideoRecapView
-                    uiLang={uiLang}
-                    userTier={userTier}
-                    isOwnerAdmin={isAdminUser}
-                    onNavigateToSettings={() => handleNavigate('/settings')}
-                    onNavigateToWallet={() => handleNavigate('/wallet')}
-                  />
-                ))}
+              {currentRoute === '/app/dub-video-recap' && (
+                <DubVideoRecapView
+                  uiLang={uiLang}
+                  userTier={userTier}
+                  isOwnerAdmin={isAdminUser}
+                  freeRemaining={freeRemaining}
+                  freeLimit={FREE_DAILY_VIDEO_LIMIT}
+                  onFreeUsageConsumed={(rem) => {
+                    if (typeof rem === 'number') setFreeRemaining(rem);
+                  }}
+                  onNavigateToSettings={() => handleNavigate('/settings')}
+                  onNavigateToWallet={() => handleNavigate('/wallet')}
+                />
+              )}
 
               {currentRoute === '/stt' && (
                 <SttStudioView
                   uiLang={uiLang}
                   proCredits={proCredits}
-                  isPaidMode={isPaidMode}
+                  isPaidMode={isPaidMode || isAdminUser}
                   activePlanId={activePlanId}
+                  isFreeTier={isEffectiveFreeUser}
+                  freeRemaining={freeRemaining}
+                  freeLimit={FREE_DAILY_VIDEO_LIMIT}
                   onDeductCredits={(_amt, serverDeductedInfo) => {
+                    if (typeof serverDeductedInfo?.freeRemaining === 'number') {
+                      setFreeRemaining(serverDeductedInfo.freeRemaining);
+                    }
                     if (serverDeductedInfo?.serverDeducted) return;
                     if (activeUserId) {
-                      fetch('/api/user/deduct-credits', {
+                      fetch(isEffectiveFreeUser ? '/api/user/free-usage' : '/api/user/deduct-credits', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json', ...getClientAuthHeaders() },
                         body: JSON.stringify({ userId: activeUserId, amount: 0 })
-                      }).catch(() => {});
+                      })
+                        .then((r) => r.json())
+                        .then((d) => {
+                          if (d?.ok && typeof d.freeRemaining === 'number') {
+                            setFreeRemaining(d.freeRemaining);
+                          }
+                        })
+                        .catch(() => {});
                     }
                   }}
                   onNavigateToWallet={() => handleNavigate('/wallet')}
@@ -765,7 +710,7 @@ export default function App() {
               {currentRoute === '/history' && (
                 <HistoryView
                   jobs={historyJobs}
-                  onOpenJobInStudio={() => handleNavigate('/app/free-recap', 'settings')}
+                  onOpenJobInStudio={() => handleNavigate('/app', 'settings')}
                   onDeleteJob={handleDeleteJob}
                 />
               )}

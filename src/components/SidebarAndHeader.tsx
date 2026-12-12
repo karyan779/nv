@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
 import {
-  Sparkles,
   Video,
   Film,
   Subtitles,
@@ -21,8 +20,7 @@ import {
   VolumeX,
   User,
   Layers,
-  Mic,
-  Lock
+  Mic
 } from 'lucide-react';
 import {
   UI_TRANSLATIONS,
@@ -137,11 +135,8 @@ export const SidebarAndHeader: React.FC<SidebarAndHeaderProps> = ({
 
   const t = UI_TRANSLATIONS[uiLang];
 
-  const isTierAllowed = (minTier?: UserPlanTier) => {
-    if (!minTier || minTier === 'free' || isOwnerAdmin) return true;
-    if (minTier === 'pro') return userTier === 'pro' || userTier === 'pro-max';
-    return userTier === 'pro-max';
-  };
+  const isFreeAllModes = userTier === 'free' && !isOwnerAdmin;
+  const isTierAllowed = (_minTier?: UserPlanTier) => true;
 
   const navItems: {
     route: AppRoute;
@@ -152,49 +147,55 @@ export const SidebarAndHeader: React.FC<SidebarAndHeaderProps> = ({
     icon: React.FC<{ className?: string }>;
   }[] = [
     {
-      route: '/app/free-recap',
-      label: t.freeRecap,
-      badge: 'FREE',
-      minTier: 'free',
-      icon: Sparkles
-    },
-    {
       route: '/app',
-      label: t.recapStudio,
-      badge: 'PRO',
-      minTier: 'pro',
+      label: uiLang === 'my' ? 'Recap Studio (Pro Mod)' : 'Recap Studio · Pro Mod',
+      sublabel: isFreeAllModes
+        ? uiLang === 'my'
+          ? 'Free: 5/day · 2:30m · Edit Lock'
+          : 'Free: 5/day · 2:30m · Edit Locked'
+        : uiLang === 'my'
+          ? 'Edit Tools + Voice အစုံ (Unlimited)'
+          : 'All Edit Tools & Voices Unlocked',
+      badge: isFreeAllModes ? '2:30M' : 'PRO',
+      minTier: 'free',
       icon: Video
     },
     {
       route: '/app/captions-only',
       label: t.translateCaptionsOnly,
       sublabel: uiLang === 'my' ? 'AI Voice မပါ စာတန်းထိုးသီးသန့်' : 'No AI Voice · Subtitles Only',
-      badge: 'PRO',
-      minTier: 'pro',
+      badge: isFreeAllModes ? '2:30M' : 'PRO',
+      minTier: 'free',
       icon: Subtitles
     },
     {
       route: '/app/dub-video-recap',
       label: 'Dub Video — RECAP LONG',
-      sublabel:
-        userTier === 'pro' && !isOwnerAdmin
+      sublabel: isFreeAllModes
+        ? uiLang === 'my'
+          ? 'Free: 2:30m (5/day) · Pro: 7m · Max: စဆုံး'
+          : 'Free: 2:30m · Pro: 7m · Max: Full'
+        : userTier === 'pro' && !isOwnerAdmin
           ? uiLang === 'my'
             ? 'Pro: 7 မိနစ်ထိ · Pro Max: စဆုံး'
             : 'Pro: 7m max · Pro Max: Full'
-          : userTier === 'pro-max' || isOwnerAdmin
-            ? uiLang === 'my'
-              ? 'Video စဆုံး (Unlimited)'
-              : 'Full Video Unlocked'
-            : undefined,
-      badge: userTier === 'pro' && !isOwnerAdmin ? '7M' : userTier === 'pro-max' || isOwnerAdmin ? 'FULL' : 'PRO',
-      minTier: 'pro',
+          : uiLang === 'my'
+            ? 'Video စဆုံး (Unlimited)'
+            : 'Full Video Unlocked',
+      badge: isFreeAllModes ? '2:30M' : userTier === 'pro' && !isOwnerAdmin ? '7M' : 'FULL',
+      minTier: 'free',
       icon: Mic
     },
     {
       route: '/app/original-recap',
       label: 'Pro Director Flow',
-      badge: 'MAX',
-      minTier: 'pro-max',
+      sublabel: isFreeAllModes
+        ? uiLang === 'my'
+          ? 'Free: 2:30m (5/day) · Paid Feature Lock'
+          : 'Free: 2:30m · Paid options locked'
+        : undefined,
+      badge: isFreeAllModes ? '2:30M' : 'MAX',
+      minTier: 'free',
       icon: Layers
     },
     {
@@ -242,7 +243,7 @@ export const SidebarAndHeader: React.FC<SidebarAndHeaderProps> = ({
             type="button"
             onClick={() => {
               playUiSound('tap');
-              onNavigate('/app/free-recap');
+              onNavigate('/app');
             }}
             className="flex items-center gap-2.5 text-left group cursor-pointer"
           >
@@ -317,21 +318,18 @@ export const SidebarAndHeader: React.FC<SidebarAndHeaderProps> = ({
                     </div>
                   )}
                 </div>
-                {!sidebarCollapsed && (isLocked || item.badge) && (
+                {!sidebarCollapsed && item.badge && (
                   <span
                     className={`inline-flex items-center gap-1 shrink-0 font-mono text-[10px] font-bold tracking-wide uppercase ${
-                      isLocked
-                        ? 'text-amber-600/80 dark:text-amber-400/80'
-                        : isActive
-                          ? 'text-amber-700 dark:text-amber-300'
-                          : item.badge === 'FREE'
-                            ? 'text-teal-600 dark:text-teal-400'
-                            : item.badge === 'MAX' || item.badge === 'FULL'
-                              ? 'text-amber-500 dark:text-amber-300'
-                              : 'text-amber-600 dark:text-amber-400'
+                      isActive
+                        ? 'text-amber-700 dark:text-amber-300'
+                        : item.badge === 'FREE' || item.badge === '2:30M'
+                          ? 'text-teal-600 dark:text-teal-400'
+                          : item.badge === 'MAX' || item.badge === 'FULL'
+                            ? 'text-amber-500 dark:text-amber-300'
+                            : 'text-amber-600 dark:text-amber-400'
                     }`}
                   >
-                    {isLocked && <Lock className="size-2.5" />}
                     <span>{item.badge}</span>
                   </span>
                 )}
@@ -433,7 +431,7 @@ export const SidebarAndHeader: React.FC<SidebarAndHeaderProps> = ({
                     ? 'Dub: Video စဆုံး'
                     : userTier === 'pro'
                       ? 'Dub: 7m Max'
-                      : 'Free (2 Keys · 2:40m)'}
+                      : 'Free (5/day · 2:30m)'}
                 </span>
                 <span
                   className={`font-mono font-bold tabular-nums ${
@@ -500,72 +498,6 @@ export const SidebarAndHeader: React.FC<SidebarAndHeaderProps> = ({
             <h1 className="truncate text-sm font-bold tracking-tight text-stone-900 dark:text-white">
               {activeTitle}
             </h1>
-            {(currentRoute === '/app/free-recap' || currentRoute === '/app') && (() => {
-              const isPaidStudio = currentRoute === '/app';
-              const toggleTarget: AppRoute = isPaidStudio ? '/app/free-recap' : '/app';
-              return (
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={isPaidStudio}
-                  aria-label="Toggle Free Mode or Paid Mode"
-                  data-testid="header-mode-swipe-toggle"
-                  onPointerDown={(e) => {
-                    e.currentTarget.dataset.swipeStartX = String(e.clientX);
-                    e.currentTarget.dataset.justSwiped = '0';
-                  }}
-                  onPointerUp={(e) => {
-                    const rawStart = e.currentTarget.dataset.swipeStartX;
-                    delete e.currentTarget.dataset.swipeStartX;
-                    if (rawStart !== undefined) {
-                      const dx = e.clientX - Number(rawStart);
-                      if (Math.abs(dx) >= 16) {
-                        e.currentTarget.dataset.justSwiped = '1';
-                        if ((dx > 0 && !isPaidStudio) || (dx < 0 && isPaidStudio)) {
-                          playUiSound('select');
-                          onNavigate(toggleTarget);
-                        }
-                      }
-                    }
-                  }}
-                  onClick={(e) => {
-                    if (e.currentTarget.dataset.justSwiped === '1') {
-                      e.currentTarget.dataset.justSwiped = '0';
-                      return;
-                    }
-                    playUiSound('select');
-                    onNavigate(toggleTarget);
-                  }}
-                  className={`hidden sm:inline-flex relative h-8 w-[124px] shrink-0 cursor-pointer items-center justify-between rounded-xl border p-0.5 transition-all select-none ${
-                    isPaidStudio
-                      ? 'border-amber-500/40 bg-amber-500/10'
-                      : 'border-teal-500/40 bg-teal-500/10'
-                  }`}
-                >
-                  <span
-                    className={`pointer-events-none absolute top-0.5 bottom-0.5 w-[59px] rounded-lg shadow-xs transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
-                      isPaidStudio
-                        ? 'translate-x-[59px] bg-amber-500'
-                        : 'translate-x-0 bg-teal-600'
-                    }`}
-                  />
-                  <span
-                    className={`relative z-10 flex w-[59px] items-center justify-center text-[11px] font-bold transition-colors ${
-                      !isPaidStudio ? 'text-white' : 'text-stone-500 dark:text-slate-400'
-                    }`}
-                  >
-                    Free
-                  </span>
-                  <span
-                    className={`relative z-10 flex w-[59px] items-center justify-center text-[11px] font-bold transition-colors ${
-                      isPaidStudio ? 'text-slate-950' : 'text-stone-500 dark:text-slate-400'
-                    }`}
-                  >
-                    Paid
-                  </span>
-                </button>
-              );
-            })()}
           </div>
 
           {/* Right Header Controls */}
@@ -635,15 +567,11 @@ export const SidebarAndHeader: React.FC<SidebarAndHeaderProps> = ({
             >
               <Zap className="size-3.5 text-amber-500 fill-amber-500 shrink-0" />
               <span>
-                {currentRoute === '/app/free-recap'
+                {!effectivePaidMode && !isOwnerAdmin
                   ? uiLang === 'my'
                     ? `အခမဲ့ ${freeRemaining} / ${freeLimit}`
                     : `Free ${freeRemaining} / ${freeLimit}`
-                  : effectivePaidMode
-                    ? 'PAID · UNLIMITED'
-                    : uiLang === 'my'
-                      ? 'Paid Mode ဝယ်မည်'
-                      : 'Upgrade Paid Mode'}
+                  : 'PAID · UNLIMITED'}
               </span>
             </button>
 

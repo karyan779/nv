@@ -1,14 +1,15 @@
-import type {
-  AspectRatioMode,
-  BlurRegion,
-  BlurStyleMode,
-  BrandLogoConfig,
-  BurmeseFontStyle,
-  ColorShiftPresetId,
-  CoverSubtitleBandConfig,
-  FocusAnchor,
-  FramingFitMode,
-  WatermarkTextConfig
+import {
+  FREE_BURMESE_FONT_ID,
+  type AspectRatioMode,
+  type BlurRegion,
+  type BlurStyleMode,
+  type BrandLogoConfig,
+  type BurmeseFontStyle,
+  type ColorShiftPresetId,
+  type CoverSubtitleBandConfig,
+  type FocusAnchor,
+  type FramingFitMode,
+  type WatermarkTextConfig
 } from '../utils/recapEngine';
 
 export const DUB_VIDEO_RECAP_FEATURE_ID = 'DUB_VIDEO_RECAP' as const;
@@ -402,6 +403,11 @@ export interface DubVideoRecapJobRecord {
   outputDurationMs?: number;
   r2OutputKey?: string;
   r2OutputUrl?: string;
+  voiceDoneCount?: number;
+  voiceTotalCount?: number;
+  isFreeTier?: boolean;
+  freeUsageRecorded?: boolean;
+  freeRemainingAfter?: number;
   keyStatusSummary?: string;
   errorMessage?: string;
   logs: string[];
@@ -513,3 +519,59 @@ export const DEFAULT_DUB_EDIT_SETTINGS: DubEditSettings = {
   autoCutRecap: false,
   autoCutGapMs: 180
 };
+
+export function sanitizeDubEditSettingsForTier(
+  settings: DubEditSettings,
+  isFreeTier: boolean
+): DubEditSettings {
+  if (!isFreeTier) return settings;
+  return {
+    ...settings,
+    outputHD: false,
+    zoom: false,
+    subtitleFontStyle: FREE_BURMESE_FONT_ID,
+    timedBlurs: [],
+    timedTexts: [],
+    watermarkEnabled: false,
+    watermarkText: '',
+    watermarkConfig: settings.watermarkConfig
+      ? {
+          ...settings.watermarkConfig,
+          enabled: false,
+          text: ''
+        }
+      : {
+          enabled: false,
+          text: '',
+          sizePx: 18,
+          opacity: 75,
+          pos: 'tr',
+          moving: false
+        },
+    brandLogo: settings.brandLogo
+      ? {
+          ...settings.brandLogo,
+          enabled: false,
+          dataUrl: undefined
+        }
+      : {
+          enabled: false,
+          dataUrl: undefined,
+          sizePx: 52,
+          opacity: 90,
+          pos: 'tl'
+        },
+    introThumbnail: settings.introThumbnail
+      ? {
+          ...settings.introThumbnail,
+          enabled: false,
+          dataUrl: undefined
+        }
+      : {
+          enabled: false,
+          dataUrl: undefined,
+          durationSec: 1.5,
+          fitMode: 'cover'
+        }
+  };
+}

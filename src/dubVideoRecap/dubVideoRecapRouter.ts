@@ -19,6 +19,7 @@ import {
   DUB_PROMPT_VERSIONS,
   DUB_VIDEO_RECAP_DISPLAY_NAME,
   DUB_VIDEO_RECAP_FEATURE_ID,
+  sanitizeDubEditSettingsForTier,
   type DubAiModelMode,
   type DubEditSettings,
   type DubExecutionMode,
@@ -70,10 +71,15 @@ import {
   resolveDubVoiceOption
 } from './ttsAndAligner';
 import {
+  FREE_DAILY_VIDEO_LIMIT,
+  FREE_MAX_DURATION_SEC,
   PRO_DUB_VIDEO_MAX_MINUTES,
   PRO_DUB_VIDEO_MAX_MS,
   VOICE_OPTIONS,
-  type UserPlanTier
+  formatVoiceLineProgressLabel,
+  isVoiceAllowedInMode,
+  type UserPlanTier,
+  type VoiceGender
 } from '../utils/recapEngine.ts';
 import {
   extractAudioTrackForAssemblyAi,
@@ -117,6 +123,8 @@ export interface DubVideoRecapRouterDeps {
     downloadFilename?: string
   ) => Promise<string | null>;
   getR2Status?: () => { configured: boolean; mode: 'r2_direct' | 'local_stream' };
+  getFreeUsage?: (userId: string) => { freeUsedToday: number; freeRemaining: number; freeLimit: number };
+  recordFreeUsage?: (userId: string) => { freeUsedToday: number; freeRemaining: number; freeLimit: number };
   jobsTempDir: string;
   keyStore?: DubSecureKeyStore;
   jobStore?: DubVideoRecapJobStore;
@@ -285,20 +293,53 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
     return { tier: 'pro-max', isAdmin: false, maxGeminiKeys: MAX_GEMINI_POOL_KEYS };
   }
 
+  function clampVoiceForTier(rawVoiceId: string | undefined, isFreeTier: boolean) {
+    const candidate = rawVoiceId || DEFAULT_DUB_VOICE_CONFIG.voiceId;
+    const safeId =
+      isFreeTier && !isVoiceAllowedInMode(candidate as VoiceGender, true)
+        ? DEFAULT_DUB_VOICE_CONFIG.voiceId
+        : candidate;
+    return resolveDubVoiceOption(safeId);
+  }
+
   function enforceDubPlanAccess(
     req: Request,
     res: Response,
-    durationMs?: number
+    durationMs?: number,
+    opts?: { skipQuotaCheck?: boolean }
   ): DubUserAccess | null {
     const access = resolveAccess(req);
     if (!access.isAdmin && access.tier === 'free') {
-      res.status(403).json({
-        ok: false,
-        code: 'DUB_REQUIRES_PRO',
-        error:
-          'Dub Video — RECAP LONG ကို Pro Plan (25,000 MMK · 7 မိနစ်ထိ) သို့မဟုတ် Pro Max (45,000 MMK · Video စဆုံး) တွင်သာ အသုံးပြုနိုင်ပါသည်။'
-      });
-      return null;
+      if (
+        typeof durationMs === 'number' &&
+        Number.isFinite(durationMs) &&
+        durationMs > (FREE_MAX_DURATION_SEC + 2) * 1000
+      ) {
+        const secsText = Math.round(durationMs / 1000);
+        res.status(403).json({
+          ok: false,
+          code: 'FREE_DURATION_LIMIT',
+          maxDurationSec: FREE_MAX_DURATION_SEC,
+          error: `Free Mod တွင် ဗီဒီယို ၁ ပုဒ်လျှင် အများဆုံး 2:30 မိနစ် (${FREE_MAX_DURATION_SEC}s) အထိသာ ပြုလုပ်နိုင်ပါသည် (ယခုဗီဒီယို: ${secsText}s)။ ဗီဒီယိုရှည်များအတွက် Paid Plan သို့ Upgrade လုပ်ပါ။`
+        });
+        return null;
+      }
+      if (!opts?.skipQuotaCheck && typeof deps.getFreeUsage === 'function') {
+        const userId = getEffectiveUserId(req, deps.resolveAuthenticatedUser);
+        if (userId) {
+          const snap = deps.getFreeUsage(userId);
+          if (snap.freeRemaining <= 0) {
+            res.status(429).json({
+              ok: false,
+              code: 'FREE_DAILY_LIMIT_REACHED',
+              freeLimit: snap.freeLimit,
+              freeRemaining: 0,
+              error: `ယနေ့ Free Mod ကန့်သတ်ချက် (တစ်ရက် ${snap.freeLimit} ပုဒ်) ပြည့်သွားပါပြီ။ မနက်ဖြန်မှ ထပ်သုံးနိုင်သည် သို့မဟုတ် Paid Plan သို့ Upgrade လုပ်ပါ။`
+            });
+            return null;
+          }
+        }
+      }
     }
     if (
       !access.isAdmin &&
@@ -437,7 +478,9 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
   // ---- 1. Feature Configuration & Model Catalog ----
   router.get('/config', (req, res) => {
     const access = resolveAccess(req);
+    const userId = getEffectiveUserId(req, deps.resolveAuthenticatedUser);
     const r2Status = deps.getR2Status?.() || { configured: false, mode: 'local_stream' as const };
+    const isFreeTier = !access.isAdmin && access.tier === 'free';
     res.json({
       ok: true,
       featureId: DUB_VIDEO_RECAP_FEATURE_ID,
@@ -448,11 +491,14 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
       assemblyAiDefaultModel: process.env.ASSEMBLYAI_SPEECH_MODEL || DEFAULT_ASSEMBLYAI_MODEL,
       maxGeminiPoolKeys: Math.min(MAX_GEMINI_POOL_KEYS, access.maxGeminiKeys),
       maxDurationMinutes: !access.isAdmin && access.tier === 'pro' ? PRO_DUB_VIDEO_MAX_MINUTES : null,
+      freeMaxDurationSec: FREE_MAX_DURATION_SEC,
+      freeDailyLimit: FREE_DAILY_VIDEO_LIMIT,
+      freeUsage: userId && deps.getFreeUsage ? deps.getFreeUsage(userId) : undefined,
       userTier: access.tier,
-      r2Configured: r2Status.configured,
-      storageMode: r2Status.mode,
+      r2Configured: isFreeTier ? false : r2Status.configured,
+      storageMode: isFreeTier ? 'local_stream' : r2Status.mode,
       defaultVoiceConfig: DEFAULT_DUB_VOICE_CONFIG,
-      defaultEditSettings: DEFAULT_DUB_EDIT_SETTINGS,
+      defaultEditSettings: sanitizeDubEditSettingsForTier(DEFAULT_DUB_EDIT_SETTINGS, isFreeTier),
       voices: VOICE_OPTIONS.map((v) => ({
         id: v.id,
         label: v.nameEn,
@@ -620,7 +666,8 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
   router.post('/jobs', async (req, res) => {
     const userId = requireUser(req, res);
     if (!userId) return;
-    if (!enforceDubPlanAccess(req, res)) return;
+    const initialAccess = enforceDubPlanAccess(req, res);
+    if (!initialAccess) return;
     try {
       const {
         localUploadId,
@@ -648,6 +695,7 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
         voiceId?: string;
       };
 
+      const isFreeTier = !initialAccess.isAdmin && initialAccess.tier === 'free';
       const jobId = `dvr_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
       const workDir = jobStore.getJobWorkDir(jobId);
       const sourceVideoPath = path.join(workDir, 'source_video.mp4');
@@ -666,6 +714,14 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
           try { fs.unlinkSync(candidate); } catch {}
         }
       } else if (r2ObjectKey) {
+        if (isFreeTier) {
+          try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
+          return res.status(403).json({
+            ok: false,
+            code: 'FREE_R2_DISABLED',
+            error: 'Free Mod တွင် Cloudflare R2 အသုံးမပြုဘဲ Server Direct Stream ဖြင့်သာ တင်နိုင်ပါသည်။'
+          });
+        }
         const downloaded = await deps.downloadR2VideoToLocal(String(r2ObjectKey), sourceVideoPath);
         if (!downloaded || !fs.existsSync(sourceVideoPath)) {
           return res.status(404).json({ ok: false, error: 'Failed to retrieve video from cloud storage.' });
@@ -692,7 +748,7 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
       const partPlan = planLongVideoParts(inspection.durationMs);
       const now = Date.now();
 
-      const resolvedVoice = resolveDubVoiceOption(voiceId || DEFAULT_DUB_VOICE_CONFIG.voiceId);
+      const resolvedVoice = clampVoiceForTier(voiceId || DEFAULT_DUB_VOICE_CONFIG.voiceId, isFreeTier);
       const cleanProjectName =
         typeof projectName === 'string' && projectName.trim()
           ? projectName.trim().slice(0, 120)
@@ -710,7 +766,7 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
         projectName: cleanProjectName,
         betterAutoMode: Boolean(betterAutoMode),
         localUploadId,
-        r2ObjectKey,
+        r2ObjectKey: isFreeTier ? undefined : r2ObjectKey,
         inspection,
         transcriptStatus: 'IDLE',
         scriptStyle: scriptStyle === 'translate' ? 'translate' : 'retell',
@@ -739,14 +795,18 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
         },
         voiceStatus: 'IDLE',
         voiceClips: [],
-        editSettings: {
-          ...DEFAULT_DUB_EDIT_SETTINGS,
-          autoCutRecap: Boolean(autoCutRecap)
-        },
+        editSettings: sanitizeDubEditSettingsForTier(
+          {
+            ...DEFAULT_DUB_EDIT_SETTINGS,
+            autoCutRecap: Boolean(autoCutRecap)
+          },
+          isFreeTier
+        ),
         renderStatus: 'IDLE',
         partPlan,
+        isFreeTier,
         logs: [
-          `[${new Date(now).toISOString()}] Imported "${cleanProjectName || inspection.fileName}" (${inspection.width}x${inspection.height}, ${inspection.fps}fps, ${(inspection.durationMs / 1000).toFixed(1)}s, rotation=${inspection.rotation}°, audio=${inspection.hasAudio ? inspection.audioCodec : 'none'}, parts=${partPlan.length}, storage=${r2ObjectKey ? 'cloudflare_r2' : 'local_stream'}, betterAuto=${Boolean(betterAutoMode)}, voice=${resolvedVoice.id}).`
+          `[${new Date(now).toISOString()}] Imported "${cleanProjectName || inspection.fileName}" (${inspection.width}x${inspection.height}, ${inspection.fps}fps, ${(inspection.durationMs / 1000).toFixed(1)}s, rotation=${inspection.rotation}°, audio=${inspection.hasAudio ? inspection.audioCodec : 'none'}, parts=${partPlan.length}, storage=${!isFreeTier && r2ObjectKey ? 'cloudflare_r2' : 'local_stream'}, betterAuto=${Boolean(betterAutoMode)}, voice=${resolvedVoice.id}${isFreeTier ? ', tier=free_2m30s' : ''}).`
         ],
         createdAt: now,
         updatedAt: now
@@ -790,6 +850,9 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
     if (!userId) return;
     const job = requireJob(req, res, userId);
     if (!job) return;
+    const access = resolveAccess(req);
+    const isFreeTier = !access.isAdmin && access.tier === 'free';
+    job.isFreeTier = isFreeTier;
 
     const body = (req.body || {}) as Partial<{
       projectName: string;
@@ -852,7 +915,7 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
     }
     if (body.voiceConfig && typeof body.voiceConfig === 'object') {
       const mergedVoice = { ...job.voiceConfig, ...body.voiceConfig };
-      const voiceMeta = resolveDubVoiceOption(mergedVoice.voiceId);
+      const voiceMeta = clampVoiceForTier(mergedVoice.voiceId, isFreeTier);
       job.voiceConfig = {
         ...mergedVoice,
         voiceId: voiceMeta.id,
@@ -867,7 +930,7 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
             ...incoming.watermarkConfig
           }
         : job.editSettings.watermarkConfig;
-      job.editSettings = {
+      const mergedSettings: DubEditSettings = {
         ...job.editSettings,
         ...incoming,
         blurBox: incoming.blurBox
@@ -912,6 +975,7 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
               ? incoming.watermarkOpacity
               : job.editSettings.watermarkOpacity
       };
+      job.editSettings = sanitizeDubEditSettingsForTier(mergedSettings, isFreeTier);
     }
 
     jobStore.saveJob(job);
@@ -1727,12 +1791,23 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
     if (!userId) return;
     const job = requireJob(req, res, userId);
     if (!job) return;
-    const access = enforceDubPlanAccess(req, res, job.inspection?.durationMs);
+    const access = enforceDubPlanAccess(req, res, job.inspection?.durationMs, {
+      skipQuotaCheck: Boolean(job.freeUsageRecorded || job.voiceStatus === 'COMPLETED')
+    });
     if (!access) return;
 
     if (!job.script || job.script.length === 0) {
       return res.status(400).json({ ok: false, error: 'Generate or import the Burmese script before voice synthesis.' });
     }
+
+    const isFreeTier = !access.isAdmin && access.tier === 'free';
+    job.isFreeTier = isFreeTier;
+    const clampedVoice = clampVoiceForTier(job.voiceConfig?.voiceId, isFreeTier);
+    job.voiceConfig = {
+      ...job.voiceConfig,
+      voiceId: clampedVoice.id,
+      engine: clampedVoice.tier === 'pro' ? 'gemini_pro' : 'edge_neural'
+    };
 
     const { onlySegmentIds, enableAutoShorten = true, settingsGeminiKey, settingsGeminiKeys } = (req.body || {}) as {
       onlySegmentIds?: number[];
@@ -1741,10 +1816,16 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
       settingsGeminiKeys?: string[];
     };
 
+    const totalExpectedLines = Array.isArray(onlySegmentIds) && onlySegmentIds.length > 0
+      ? onlySegmentIds.length
+      : job.script.length;
     const ctrl = startJobController(job.jobId);
     job.status = 'RUNNING';
     job.currentStage = 'voice';
     job.voiceStatus = 'RUNNING';
+    job.voiceDoneCount = 0;
+    job.voiceTotalCount = totalExpectedLines;
+    job.keyStatusSummary = formatVoiceLineProgressLabel(0, totalExpectedLines);
     job.errorMessage = undefined;
     jobStore.saveJob(job);
 
@@ -1806,6 +1887,9 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
             const idx = job.voiceClips.findIndex((c) => c.id === clip.id);
             if (idx >= 0) job.voiceClips[idx] = clip;
             else job.voiceClips.push(clip);
+            job.voiceDoneCount = completedCount;
+            job.voiceTotalCount = totalCount;
+            job.keyStatusSummary = formatVoiceLineProgressLabel(completedCount, totalCount);
             job.progress = 68 + Math.round((completedCount / Math.max(1, totalCount)) * 14);
             jobStore.saveJob(job);
           }
@@ -1858,7 +1942,10 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
     if (!userId) return;
     const job = requireJob(req, res, userId);
     if (!job) return;
-    if (!enforceDubPlanAccess(req, res, job.inspection?.durationMs)) return;
+    const access = enforceDubPlanAccess(req, res, job.inspection?.durationMs, {
+      skipQuotaCheck: Boolean(job.freeUsageRecorded)
+    });
+    if (!access) return;
 
     if (!job.inspection) {
       return res.status(400).json({ ok: false, error: 'Media inspection missing.' });
@@ -1869,6 +1956,10 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
         error: 'Generate and align the Burmese voice narration before rendering the final video.'
       });
     }
+
+    const isFreeTier = !access.isAdmin && access.tier === 'free';
+    job.isFreeTier = isFreeTier;
+    job.editSettings = sanitizeDubEditSettingsForTier(job.editSettings, isFreeTier);
 
     const { retryFailedPartsOnly = false } = (req.body || {}) as {
       retryFailedPartsOnly?: boolean;
@@ -1911,7 +2002,7 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
         job.outputVttPath = result.outputVttPath;
         job.outputVerified = result.verified;
         job.outputDurationMs = result.outputDurationMs;
-        if (deps.getR2Status?.().configured && deps.uploadLocalVideoToR2) {
+        if (!isFreeTier && deps.getR2Status?.().configured && deps.uploadLocalVideoToR2) {
           job.progress = 98;
           job.keyStatusSummary = 'Uploading rendered MP4 to Cloudflare R2...';
           jobStore.saveJob(job);
@@ -1921,6 +2012,11 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
         job.status = 'COMPLETED';
         job.currentStage = 'export';
         job.progress = 100;
+        if (isFreeTier && !job.freeUsageRecorded && typeof deps.recordFreeUsage === 'function') {
+          const snap = deps.recordFreeUsage(userId);
+          job.freeUsageRecorded = true;
+          job.freeRemainingAfter = snap.freeRemaining;
+        }
         const cutTag = result.autoCutSummary
           ? ` (Auto-Cut ${(result.autoCutSummary.sourceDurationMs / 1000).toFixed(1)}s → ${(result.outputDurationMs / 1000).toFixed(1)}s)`
           : '';
@@ -1949,12 +2045,17 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
     if (!userId) return;
     const job = requireJob(req, res, userId);
     if (!job) return;
-    const access = enforceDubPlanAccess(req, res, job.inspection?.durationMs);
+    const access = enforceDubPlanAccess(req, res, job.inspection?.durationMs, {
+      skipQuotaCheck: Boolean(job.freeUsageRecorded)
+    });
     if (!access) return;
 
     if (!job.inspection) {
       return res.status(400).json({ ok: false, error: 'Media inspection missing. Re-upload the video.' });
     }
+
+    const isFreeTier = !access.isAdmin && access.tier === 'free';
+    job.isFreeTier = isFreeTier;
 
     const {
       scriptStyle,
@@ -1988,15 +2089,15 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
       job.promptVersion =
         scriptStyle === 'translate' ? DUB_PROMPT_VERSIONS.translate : DUB_PROMPT_VERSIONS.retell;
     }
-    if (voiceConfig && typeof voiceConfig === 'object') {
-      const mergedVoice = { ...job.voiceConfig, ...voiceConfig };
-      const voiceMeta = resolveDubVoiceOption(mergedVoice.voiceId);
-      job.voiceConfig = {
-        ...mergedVoice,
-        voiceId: voiceMeta.id,
-        engine: voiceMeta.tier === 'pro' ? 'gemini_pro' : 'edge_neural'
-      };
-    }
+    const mergedVoice = voiceConfig && typeof voiceConfig === 'object'
+      ? { ...job.voiceConfig, ...voiceConfig }
+      : job.voiceConfig;
+    const voiceMeta = clampVoiceForTier(mergedVoice.voiceId, isFreeTier);
+    job.voiceConfig = {
+      ...mergedVoice,
+      voiceId: voiceMeta.id,
+      engine: voiceMeta.tier === 'pro' ? 'gemini_pro' : 'edge_neural'
+    };
     if (editSettings && typeof editSettings === 'object') {
       const incoming = editSettings;
       job.editSettings = {
@@ -2031,6 +2132,7 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
           : job.editSettings.introThumbnail
       };
     }
+    job.editSettings = sanitizeDubEditSettingsForTier(job.editSettings, isFreeTier);
 
     job.betterAutoMode = true;
     job.executionMode = 'auto';
@@ -2294,8 +2396,10 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
         const voiceMeta = resolveDubVoiceOption(job.voiceConfig.voiceId);
         job.currentStage = 'voice';
         job.voiceStatus = 'RUNNING';
+        job.voiceDoneCount = 0;
+        job.voiceTotalCount = job.script.length;
         job.progress = 70;
-        job.keyStatusSummary = `Auto Mode (3/4): Generating voice (${voiceMeta.nameEn.split('·')[0].trim()})...`;
+        job.keyStatusSummary = `Auto Mode (3/4): ${formatVoiceLineProgressLabel(0, job.script.length)}`;
         jobStore.saveJob(job);
 
         const combinedUserKeys = buildCombinedUserGeminiKeys(
@@ -2351,8 +2455,10 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
             const idx = job.voiceClips.findIndex((c) => c.id === clip.id);
             if (idx >= 0) job.voiceClips[idx] = clip;
             else job.voiceClips.push(clip);
+            job.voiceDoneCount = completedCount;
+            job.voiceTotalCount = totalCount;
             job.progress = 68 + Math.round((completedCount / Math.max(1, totalCount)) * 14);
-            job.keyStatusSummary = `Auto Mode (3/4): Voice ${completedCount}/${totalCount} (${voiceMeta.nameEn.split('·')[0].trim()})`;
+            job.keyStatusSummary = `Auto Mode (3/4): ${formatVoiceLineProgressLabel(completedCount, totalCount)}`;
             jobStore.saveJob(job);
           }
         });
@@ -2408,7 +2514,7 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
         job.outputVttPath = result.outputVttPath;
         job.outputVerified = result.verified;
         job.outputDurationMs = result.outputDurationMs;
-        if (deps.getR2Status?.().configured && deps.uploadLocalVideoToR2) {
+        if (!isFreeTier && deps.getR2Status?.().configured && deps.uploadLocalVideoToR2) {
           job.progress = 98;
           job.keyStatusSummary = 'Auto Mode (4/4): Uploading final MP4 to Cloudflare R2...';
           jobStore.saveJob(job);
@@ -2418,6 +2524,11 @@ export function createDubVideoRecapRouter(deps: DubVideoRecapRouterDeps) {
         job.status = 'COMPLETED';
         job.currentStage = 'export';
         job.progress = 100;
+        if (isFreeTier && !job.freeUsageRecorded && typeof deps.recordFreeUsage === 'function') {
+          const snap = deps.recordFreeUsage(userId);
+          job.freeUsageRecorded = true;
+          job.freeRemainingAfter = snap.freeRemaining;
+        }
         const cutTag = result.autoCutSummary
           ? ` (Auto-Cut ${(result.autoCutSummary.sourceDurationMs / 1000).toFixed(1)}s → ${(result.outputDurationMs / 1000).toFixed(1)}s)`
           : '';

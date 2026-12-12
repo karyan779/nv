@@ -1250,7 +1250,7 @@ export const AdminPanelView: React.FC<{
               <p className="text-[10px] text-gray-500 dark:text-zinc-400">
                 {creditToolMode === 'grant'
                   ? 'Paid Mode ဖွင့်ပေးလိုက်လျှင် Credit ဖြတ်ခြင်းမရှိဘဲ UNLIMITED အသုံးပြုနိုင်ပါမည် (Server-Side Only)'
-                  : 'Free Mode ပြန်ချလိုက်လျှင် ယင်းအကောင့်သည် Free Mode (5/day, Max 2:40m) သာ သုံးခွင့်ရပါမည်'}
+                  : 'Free Mode ပြန်ချလိုက်လျှင် ယင်းအကောင့်သည် Free Mode (5/day, Max 2:30m · All Modes) သာ သုံးခွင့်ရပါမည်'}
               </p>
             </div>
 

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Ban, Check, Sparkles } from 'lucide-react';
+import { Ban, Check, Lock, Sparkles } from 'lucide-react';
 import {
   COLOR_SHIFT_PRESETS,
   type ColorShiftFilterCategory,
@@ -54,7 +54,9 @@ export const CapCutFilterGrid: React.FC<CapCutFilterGridProps> = ({
   return (
     <div
       data-testid={`${testIdPrefix}-panel`}
-      className="space-y-2.5 rounded-xl border border-stone-200/80 bg-stone-50/70 p-3 dark:border-slate-800 dark:bg-[#111722]"
+      className={`space-y-2.5 rounded-xl border border-stone-200/80 bg-stone-50/70 p-3 dark:border-slate-800 dark:bg-[#111722] ${
+        disabled ? 'opacity-65' : ''
+      }`}
     >
       {/* Header + Active Filter Name */}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -63,6 +65,12 @@ export const CapCutFilterGrid: React.FC<CapCutFilterGridProps> = ({
           <span className="text-[11px] font-bold text-stone-800 dark:text-slate-100">
             {isMy ? 'CapCut စတိုင် Video Filters (၂၀ မျိုး)' : 'CapCut-Style Video Filters (20 FX)'}
           </span>
+          {disabled && (
+            <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-400">
+              <Lock className="size-2.5" />
+              Paid
+            </span>
+          )}
         </div>
         <span className="text-[10.5px] font-bold text-amber-700 dark:text-amber-300">
           {enabled && activePreset
@@ -87,7 +95,7 @@ export const CapCutFilterGrid: React.FC<CapCutFilterGridProps> = ({
                 playUiSound('select');
                 setActiveCat(tab.id);
               }}
-              className={`h-7 whitespace-nowrap rounded-lg border px-2.5 text-[10.5px] font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+              className={`h-7 whitespace-nowrap rounded-lg border px-2.5 text-[10.5px] font-bold transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${
                 isTabActive
                   ? 'border-teal-500 bg-teal-500 text-slate-950'
                   : 'border-stone-200 bg-white text-stone-600 hover:border-amber-500/60 dark:border-slate-700/80 dark:bg-[#0D111A] dark:text-slate-300'
@@ -113,7 +121,7 @@ export const CapCutFilterGrid: React.FC<CapCutFilterGridProps> = ({
             playUiSound('select');
             onSelectNone();
           }}
-          className={`flex flex-col items-center justify-between overflow-hidden rounded-xl border transition-all cursor-pointer disabled:opacity-50 ${
+          className={`flex flex-col items-center justify-between overflow-hidden rounded-xl border transition-all cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${
             !enabled
               ? 'border-amber-500 bg-amber-500/15 ring-1 ring-amber-500/50 dark:border-amber-400'
               : 'border-stone-200 bg-white hover:border-amber-500/50 dark:border-slate-700/80 dark:bg-[#0D111A]'
@@ -146,7 +154,7 @@ export const CapCutFilterGrid: React.FC<CapCutFilterGridProps> = ({
                 playUiSound('select');
                 onSelectPreset(preset.id);
               }}
-              className={`group relative flex flex-col items-center justify-between overflow-hidden rounded-xl border transition-all cursor-pointer disabled:opacity-50 ${
+              className={`group relative flex flex-col items-center justify-between overflow-hidden rounded-xl border transition-all cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${
                 isSelected
                   ? 'border-amber-500 bg-amber-500/15 ring-1 ring-amber-500/50 dark:border-amber-400'
                   : 'border-stone-200 bg-white hover:border-amber-500/60 dark:border-slate-700/80 dark:bg-[#0D111A]'

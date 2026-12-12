@@ -16,12 +16,14 @@ import {
   Type,
   Volume2,
   ArrowRight,
-  Film
+  Film,
+  Lock
 } from 'lucide-react';
 import {
   BURMESE_FONT_STYLES,
   CAPTION_COLOR_PRESETS,
   DEFAULT_DEEPRECAP_EDIT_CONFIG,
+  FREE_BURMESE_FONT_ID,
   calculateSubtitleScalePercent,
   resolveBurmeseFontMeta,
   type AntiCopyrightEffects,
@@ -215,6 +217,8 @@ export interface DubVideoEditStudioProps {
   isRendering?: boolean;
   renderProgress?: number;
   renderMessage?: string;
+  isFreeTier?: boolean;
+  onUpgradeClick?: () => void;
 }
 
 export const DubVideoEditStudio: React.FC<DubVideoEditStudioProps> = ({
@@ -233,7 +237,9 @@ export const DubVideoEditStudio: React.FC<DubVideoEditStudioProps> = ({
   disabled = false,
   isRendering = false,
   renderProgress = 0,
-  renderMessage = ''
+  renderMessage = '',
+  isFreeTier = false,
+  onUpgradeClick
 }) => {
   const isMy = uiLang === 'my';
   const [activeTab, setActiveTab] = useState<EditStudioTab>('video');
@@ -739,8 +745,15 @@ export const DubVideoEditStudio: React.FC<DubVideoEditStudioProps> = ({
                 <div className="flex items-center gap-2 min-w-0">
                   <ImageIcon className="size-3.5 text-teal-500 shrink-0" />
                   <div className="min-w-0">
-                    <span className="block text-xs font-semibold text-stone-800 dark:text-slate-200 truncate">
-                      {isMy ? 'Video ရှေ့ဆုံး Thumbnail ထည့်မည်' : 'Intro Thumbnail (0:00 Cover)'}
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-stone-800 dark:text-slate-200 truncate">
+                      <span className="truncate">
+                        {isMy ? 'Video ရှေ့ဆုံး Thumbnail ထည့်မည်' : 'Intro Thumbnail (0:00 Cover)'}
+                      </span>
+                      {isFreeTier && (
+                        <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-300">
+                          <Lock className="size-2.5" /> Paid
+                        </span>
+                      )}
                     </span>
                     <span className="block text-[10px] text-stone-400 dark:text-slate-500 truncate">
                       {isMy
@@ -752,9 +765,10 @@ export const DubVideoEditStudio: React.FC<DubVideoEditStudioProps> = ({
                 <StudioSwitch
                   ariaLabel="Intro Thumbnail"
                   testId="dub-edit-intro-thumb-switch"
-                  disabled={disabled}
-                  checked={Boolean(introThumbnail.enabled)}
+                  disabled={disabled || isFreeTier}
+                  checked={!isFreeTier && Boolean(introThumbnail.enabled)}
                   onCheckedChange={(checked) => {
+                    if (isFreeTier) return;
                     onChangeEditSettings((prev) => ({
                       ...prev,
                       introThumbnail: {
@@ -767,7 +781,7 @@ export const DubVideoEditStudio: React.FC<DubVideoEditStudioProps> = ({
                 />
               </div>
 
-              {introThumbnail.enabled && (
+              {!isFreeTier && introThumbnail.enabled && (
                 <div className="space-y-2.5 rounded-xl border border-stone-200/80 dark:border-slate-800 bg-stone-50/70 dark:bg-[#0D1117] p-2.5">
                   <div className="flex items-center gap-2.5">
                     {introThumbnail.dataUrl ? (
@@ -1533,27 +1547,36 @@ export const DubVideoEditStudio: React.FC<DubVideoEditStudioProps> = ({
                   </div>
                   <div className="grid max-h-[210px] grid-cols-2 gap-1.5 overflow-y-auto pr-0.5">
                     {BURMESE_FONT_STYLES.map((font) => {
-                      const active = editSettings.subtitleFontStyle === font.id;
+                      const isFontLocked = isFreeTier && font.id !== FREE_BURMESE_FONT_ID;
+                      const active = (isFreeTier ? FREE_BURMESE_FONT_ID : editSettings.subtitleFontStyle) === font.id;
                       return (
                         <button
                           key={font.id}
                           type="button"
-                          disabled={disabled}
+                          disabled={disabled || isFontLocked}
                           onClick={() => {
+                            if (isFontLocked) {
+                              playUiSound('blocked');
+                              onUpgradeClick?.();
+                              return;
+                            }
                             playUiSound('select');
                             onChangeEditSettings((prev) => ({
                               ...prev,
                               subtitleFontStyle: font.id as BurmeseFontStyle
                             }));
                           }}
-                          className={`flex flex-col items-start rounded-xl border px-2.5 py-2 text-left transition-all cursor-pointer ${
+                          className={`flex flex-col items-start rounded-xl border px-2.5 py-2 text-left transition-all ${
+                            isFontLocked ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+                          } ${
                             active
                               ? 'border-amber-500 bg-amber-500/15 text-amber-800 dark:text-amber-200'
                               : 'border-stone-200/80 bg-[#FAF8F4] text-stone-700 hover:border-stone-300 dark:border-slate-800 dark:bg-[#151C26] dark:text-slate-200'
                           }`}
                         >
-                          <span className="w-full truncate text-[10px] font-bold opacity-80">
-                            {font.shortName}
+                          <span className="flex w-full items-center justify-between gap-1 text-[10px] font-bold opacity-80">
+                            <span className="truncate">{font.shortName}</span>
+                            {isFontLocked && <Lock className="size-2.5 shrink-0 text-amber-500" />}
                           </span>
                           <span
                             style={{
@@ -1645,9 +1668,14 @@ export const DubVideoEditStudio: React.FC<DubVideoEditStudioProps> = ({
                   <span>
                     {isMy ? 'Brand Watermark နှင့် Circular Logo' : 'Brand Watermark & Circular Logo'}
                   </span>
+                  {isFreeTier && (
+                    <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-300">
+                      <Lock className="size-2.5" /> Paid
+                    </span>
+                  )}
                 </span>
                 <span className="flex items-center gap-1.5">
-                  {(watermarkText.enabled || brandLogo.enabled) && (
+                  {!isFreeTier && (watermarkText.enabled || brandLogo.enabled) && (
                     <span className="rounded bg-teal-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-teal-600 dark:text-teal-400">
                       ON
                     </span>
@@ -1668,22 +1696,24 @@ export const DubVideoEditStudio: React.FC<DubVideoEditStudioProps> = ({
                       <span className="flex items-center gap-1.5 text-[11px] font-semibold text-stone-800 dark:text-slate-200">
                         <Type className="size-3.5 text-stone-500" />
                         Watermark Text
+                        {isFreeTier && <Lock className="size-3 text-amber-500" />}
                       </span>
                       <StudioSwitch
                         ariaLabel="Watermark Text"
-                        disabled={disabled}
-                        checked={watermarkText.enabled}
-                        onCheckedChange={(checked) =>
+                        disabled={disabled || isFreeTier}
+                        checked={!isFreeTier && watermarkText.enabled}
+                        onCheckedChange={(checked) => {
+                          if (isFreeTier) return;
                           onChangeEditSettings((prev) => ({
                             ...prev,
                             watermarkEnabled: checked,
                             watermarkConfig: { ...watermarkText, enabled: checked }
-                          }))
-                        }
+                          }));
+                        }}
                       />
                     </div>
 
-                    {watermarkText.enabled && (
+                    {!isFreeTier && watermarkText.enabled && (
                       <div className="flex flex-col gap-2">
                         <input
                           type="text"
@@ -1798,21 +1828,23 @@ export const DubVideoEditStudio: React.FC<DubVideoEditStudioProps> = ({
                       <span className="flex items-center gap-1.5 text-[11px] font-semibold text-stone-800 dark:text-slate-200">
                         <ImageIcon className="size-3.5 text-teal-500" />
                         {isMy ? 'Circular Brand Logo (အဝိုင်း)' : 'Circular Brand Logo'}
+                        {isFreeTier && <Lock className="size-3 text-amber-500" />}
                       </span>
                       <StudioSwitch
                         ariaLabel="Circular Brand Logo"
-                        disabled={disabled}
-                        checked={brandLogo.enabled}
-                        onCheckedChange={(checked) =>
+                        disabled={disabled || isFreeTier}
+                        checked={!isFreeTier && brandLogo.enabled}
+                        onCheckedChange={(checked) => {
+                          if (isFreeTier) return;
                           onChangeEditSettings((prev) => ({
                             ...prev,
                             brandLogo: { ...brandLogo, enabled: checked }
-                          }))
-                        }
+                          }));
+                        }}
                       />
                     </div>
 
-                    {brandLogo.enabled && (
+                    {!isFreeTier && brandLogo.enabled && (
                       <div className="flex flex-col gap-2">
                         <input
                           ref={logoFileInputRef}
@@ -1997,22 +2029,33 @@ export const DubVideoEditStudio: React.FC<DubVideoEditStudioProps> = ({
                       onChangeEditSettings((p) => ({ ...p, pitchShift: v }))
                   }
                 ] as const
-              ).map((row) => (
-                <div
-                  key={row.key}
-                  className="flex items-center justify-between border-b border-stone-100 py-2 dark:border-slate-800/70"
-                >
-                  <span className="text-xs font-medium text-stone-700 dark:text-slate-200">
-                    {row.label}
-                  </span>
-                  <StudioSwitch
-                    ariaLabel={row.label}
-                    disabled={disabled}
-                    checked={row.checked}
-                    onCheckedChange={row.toggle}
-                  />
-                </div>
-              ))}
+              ).map((row) => {
+                const rowLocked = isFreeTier && (row.key === 'outputHD' || row.key === 'zoom');
+                return (
+                  <div
+                    key={row.key}
+                    className="flex items-center justify-between border-b border-stone-100 py-2 dark:border-slate-800/70"
+                  >
+                    <span className="flex items-center gap-1.5 text-xs font-medium text-stone-700 dark:text-slate-200">
+                      <span>{row.label}</span>
+                      {rowLocked && (
+                        <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-300">
+                          <Lock className="size-2.5" /> Paid
+                        </span>
+                      )}
+                    </span>
+                    <StudioSwitch
+                      ariaLabel={row.label}
+                      disabled={disabled || rowLocked}
+                      checked={rowLocked ? false : row.checked}
+                      onCheckedChange={(v) => {
+                        if (rowLocked) return;
+                        row.toggle(v);
+                      }}
+                    />
+                  </div>
+                );
+              })}
 
               {/* CapCut-Style 20 Video Filters */}
               <div className="pt-2.5">
@@ -2035,10 +2078,10 @@ export const DubVideoEditStudio: React.FC<DubVideoEditStudioProps> = ({
                 />
               </div>
 
-              {/* Timed Blur & Timed Add Text Overlays (Paid Mode Full Unlocked) */}
+              {/* Timed Blur & Timed Add Text Overlays */}
               <CopyrightTimedOverlaysPanel
                 uiLang={uiLang}
-                isFreeTier={false}
+                isFreeTier={Boolean(isFreeTier)}
                 videoDuration={effectiveDuration}
                 currentTimeSec={previewCurrentTimeSec}
                 editConfig={liveDeepEditConfig}

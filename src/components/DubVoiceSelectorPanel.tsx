@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { Crown, Loader2, Play, Sparkles, Square, Volume2 } from 'lucide-react';
+import { Crown, Loader2, Lock, Play, Sparkles, Square, Volume2 } from 'lucide-react';
 import {
   VOICE_OPTIONS,
   getClientAuthHeaders,
@@ -15,6 +15,8 @@ export interface DubVoiceSelectorPanelProps {
   onSelectVoice: (voice: VoiceOptionMeta) => void;
   compact?: boolean;
   disabled?: boolean;
+  isFreeTier?: boolean;
+  onUpgradeClick?: () => void;
 }
 
 type VoiceFilterTab = 'all' | 'free' | 'pro';
@@ -30,7 +32,9 @@ export const DubVoiceSelectorPanel: React.FC<DubVoiceSelectorPanelProps> = ({
   selectedVoiceId,
   onSelectVoice,
   compact = false,
-  disabled = false
+  disabled = false,
+  isFreeTier = false,
+  onUpgradeClick
 }) => {
   const isMy = uiLang === 'my';
   const [tierTab, setTierTab] = useState<VoiceFilterTab>('all');
@@ -65,9 +69,24 @@ export const DubVoiceSelectorPanel: React.FC<DubVoiceSelectorPanelProps> = ({
     setPlayingVoiceId(null);
   };
 
+  const handleLockedProNotice = () => {
+    playUiSound('blocked');
+    setPreviewErr(
+      isMy
+        ? '🔒 Pro AI Voice များသည် Paid Plan တွင်သာ အသုံးပြုနိုင်ပါသည်။ Free Mode တွင် Free AI Voice 12 မျိုးကို အခမဲ့ သုံးနိုင်ပါသည်။'
+        : '🔒 Pro AI Voices require a Paid Plan. Free Mode includes all 12 Free AI Voices.'
+    );
+  };
+
   const handlePreviewVoice = async (e: React.MouseEvent, voice: VoiceOptionMeta) => {
     e.stopPropagation();
     setPreviewErr(null);
+
+    if (isFreeTier && voice.tier === 'pro') {
+      stopPreviewAudio();
+      handleLockedProNotice();
+      return;
+    }
 
     if (playingVoiceId === voice.id) {
       stopPreviewAudio();
@@ -188,16 +207,25 @@ export const DubVoiceSelectorPanel: React.FC<DubVoiceSelectorPanelProps> = ({
                 : 'text-stone-500 dark:text-slate-400 hover:text-stone-900 dark:hover:text-white'
             }`}
           >
-            <Crown className="size-3" />
+            {isFreeTier ? <Lock className="size-3" /> : <Crown className="size-3" />}
             <span>{isMy ? `Paid Pro (${proCount})` : `Paid Pro (${proCount})`}</span>
           </button>
         </div>
       </div>
 
       {previewErr && (
-        <p className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
-          {previewErr}
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+          <span>{previewErr}</span>
+          {isFreeTier && onUpgradeClick && (
+            <button
+              type="button"
+              onClick={onUpgradeClick}
+              className="rounded-lg bg-amber-500 hover:bg-amber-400 px-2 py-0.5 text-[10px] font-bold text-slate-950 cursor-pointer shrink-0"
+            >
+              {isMy ? 'Paid ဖွင့်မည်' : 'Upgrade'}
+            </button>
+          )}
+        </div>
       )}
 
       {/* Voice Grid */}
@@ -209,6 +237,7 @@ export const DubVoiceSelectorPanel: React.FC<DubVoiceSelectorPanelProps> = ({
         {filteredVoices.map((voice) => {
           const isSelected = normalizedSelected === voice.id;
           const isPro = voice.tier === 'pro';
+          const isLockedPro = isFreeTier && isPro;
           const isLoading = previewLoadingId === voice.id;
           const isPlaying = playingVoiceId === voice.id;
 
@@ -217,8 +246,14 @@ export const DubVoiceSelectorPanel: React.FC<DubVoiceSelectorPanelProps> = ({
               key={voice.id}
               role="button"
               tabIndex={disabled ? -1 : 0}
+              aria-disabled={disabled || isLockedPro}
               onClick={() => {
                 if (disabled) return;
+                if (isLockedPro) {
+                  handleLockedProNotice();
+                  return;
+                }
+                setPreviewErr(null);
                 playUiSound('select');
                 onSelectVoice(voice);
               }}
@@ -226,14 +261,19 @@ export const DubVoiceSelectorPanel: React.FC<DubVoiceSelectorPanelProps> = ({
                 if (disabled) return;
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
+                  if (isLockedPro) {
+                    handleLockedProNotice();
+                    return;
+                  }
+                  setPreviewErr(null);
                   playUiSound('select');
                   onSelectVoice(voice);
                 }
               }}
               className={`group flex items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-all ${
-                disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+                disabled || isLockedPro ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
               } ${
-                isSelected
+                isSelected && !isLockedPro
                   ? isPro
                     ? 'border-amber-500 bg-amber-500/12 ring-1 ring-amber-500/40'
                     : 'border-teal-500 bg-teal-500/10 ring-1 ring-teal-500/35'
@@ -252,8 +292,8 @@ export const DubVoiceSelectorPanel: React.FC<DubVoiceSelectorPanelProps> = ({
                     </p>
                     {isPro ? (
                       <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide text-amber-700 dark:text-amber-300">
-                        <Crown className="size-2.5" />
-                        PRO AI
+                        {isLockedPro ? <Lock className="size-2.5" /> : <Crown className="size-2.5" />}
+                        {isLockedPro ? 'LOCKED · PAID' : 'PRO AI'}
                       </span>
                     ) : (
                       <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-teal-500/15 px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide text-teal-700 dark:text-teal-300">
@@ -272,14 +312,26 @@ export const DubVoiceSelectorPanel: React.FC<DubVoiceSelectorPanelProps> = ({
                 type="button"
                 disabled={disabled || isLoading}
                 onClick={(e) => handlePreviewVoice(e, voice)}
-                title={isMy ? 'အသံနမူနာ နားထောင်ရန်' : 'Preview voice'}
+                title={
+                  isLockedPro
+                    ? isMy
+                      ? 'Paid Plan တွင်သာ နားထောင်နိုင်သည်'
+                      : 'Paid Plan required'
+                    : isMy
+                      ? 'အသံနမူနာ နားထောင်ရန်'
+                      : 'Preview voice'
+                }
                 className={`flex size-8 shrink-0 items-center justify-center rounded-lg border transition-colors cursor-pointer ${
-                  isPlaying
-                    ? 'border-amber-500 bg-amber-500 text-slate-950'
-                    : 'border-stone-200 dark:border-slate-700 bg-white dark:bg-[#0D1117] text-stone-600 dark:text-slate-300 hover:border-amber-500/60 hover:text-amber-500'
+                  isLockedPro
+                    ? 'border-stone-200 dark:border-slate-700 bg-white/70 dark:bg-[#0D1117] text-amber-500/80'
+                    : isPlaying
+                      ? 'border-amber-500 bg-amber-500 text-slate-950'
+                      : 'border-stone-200 dark:border-slate-700 bg-white dark:bg-[#0D1117] text-stone-600 dark:text-slate-300 hover:border-amber-500/60 hover:text-amber-500'
                 }`}
               >
-                {isLoading ? (
+                {isLockedPro ? (
+                  <Lock className="size-3.5" />
+                ) : isLoading ? (
                   <Loader2 className="size-3.5 animate-spin" />
                 ) : isPlaying ? (
                   <Square className="size-3 fill-current" />

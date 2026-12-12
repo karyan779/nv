@@ -71,7 +71,8 @@ import {
   resolveOriginalRecapVoiceSpec,
   sanitizeTextForTtsRetry,
   extractBase64AudioFromGeminiResponse,
-  validateSceneMatchCandidate
+  validateSceneMatchCandidate,
+  sanitizeOriginalRecapInputForTier
 } from './promptsAndRules';
 import {
   ORIGINAL_RECAP_WORK_DIR,
@@ -3334,6 +3335,8 @@ test('Gemini Pro TTS key rotator distinguishes short RPM burst vs daily RPD and 
       },
       {
         poolFilePath: poolFile,
+        envGeminiApiKey: '',
+        envGeminiApiKeys: '',
         allowAdminPool: true,
         skipPoolCooldownOnQuota: true,
         modelName: 'gemini-2.5-flash-preview-tts',
@@ -3882,10 +3885,75 @@ test('Pro Director A/V sync locks Original timeline to refSec without drift, enf
   assert.equal(driftedCandidate.valid, false, 'Must reject wildly off-anchor AI scene match (>18s from refSec)');
 });
 
+test('sanitizeOriginalRecapInputForTier coerces Free tier inputs while leaving Paid inputs intact', () => {
+  const paidInput = {
+    videoInput: '/tmp/v.mp4',
+    category: 'Movie / Series' as const,
+    targetLanguage: 'English',
+    subtitleLanguage: 'Thai',
+    scriptStyle: 'Fast Recap' as const,
+    narrationTone: 'Dramatic' as const,
+    targetLength: 'Long' as const,
+    targetDurationSec: 360,
+    voiceId: 'kore',
+    watermarkImagePath: '/tmp/logo.png',
+    seriesContinuity: {
+      partNumber: 2,
+      seriesTitle: 'Part 2 Movie',
+      previousPartSummary: 'Prev summary'
+    },
+    editSettings: {
+      aspectRatio: '9:16' as const,
+      fitMode: 'pad' as const,
+      outputHD: true,
+      zoom: true,
+      mirror: true,
+      crop: true,
+      grain: true,
+      subtitleFontStyle: 'Pyidaungsu' as const,
+      watermarkText: {
+        enabled: true,
+        text: '@Channel',
+        sizePx: 20,
+        opacity: 80,
+        pos: 'tr' as const,
+        moving: false
+      },
+      brandLogo: {
+        enabled: true,
+        dataUrl: 'data:image/png;base64,ABC',
+        sizePx: 60,
+        opacity: 90,
+        pos: 'tl' as const
+      },
+      timedBlurs: [{ id: 'b1', startSec: 0, endSec: 5, x: 10, y: 10, width: 20, height: 10, blurStrength: 20 }],
+      timedTexts: [{ id: 't1', startSec: 0, endSec: 5, text: 'Txt', x: 50, y: 20, fontSize: 24, color: '#FFFFFF', bgColor: '#000000' }]
+    }
+  };
 
+  const freeClean = sanitizeOriginalRecapInputForTier(paidInput, true);
+  assert.equal(freeClean.targetLanguage, 'Burmese');
+  assert.equal(freeClean.subtitleLanguage, 'Burmese');
+  assert.equal(freeClean.targetLength, 'Medium');
+  assert.equal(freeClean.targetDurationSec, 150);
+  assert.equal(freeClean.voiceId, 'male');
+  assert.equal(freeClean.watermarkImagePath, undefined);
+  assert.equal(freeClean.seriesContinuity, undefined);
+  assert.equal(freeClean.editSettings?.outputHD, false);
+  assert.equal(freeClean.editSettings?.zoom, false);
+  assert.equal(freeClean.editSettings?.mirror, true);
+  assert.equal(freeClean.editSettings?.subtitleFontStyle, 'Yati_Round');
+  assert.equal(freeClean.editSettings?.watermarkText?.enabled, false);
+  assert.equal(freeClean.editSettings?.brandLogo?.enabled, false);
+  assert.deepEqual(freeClean.editSettings?.timedBlurs, []);
+  assert.deepEqual(freeClean.editSettings?.timedTexts, []);
 
-
-
-
-
-
+  const paidClean = sanitizeOriginalRecapInputForTier(paidInput, false);
+  assert.equal(paidClean.targetLanguage, 'English');
+  assert.equal(paidClean.targetLength, 'Long');
+  assert.equal(paidClean.targetDurationSec, 360);
+  assert.equal(paidClean.voiceId, 'kore');
+  assert.equal(paidClean.seriesContinuity?.partNumber, 2);
+  assert.equal(paidClean.editSettings?.outputHD, true);
+  assert.equal(paidClean.editSettings?.zoom, true);
+});

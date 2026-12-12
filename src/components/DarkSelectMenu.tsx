@@ -7,6 +7,7 @@ export interface DarkSelectOption {
   sublabel?: string;
   orbGradient?: string;
   badge?: string;
+  disabled?: boolean;
 }
 
 interface DarkSelectMenuProps {
@@ -108,20 +109,26 @@ export const DarkSelectMenu: React.FC<DarkSelectMenuProps> = ({
         >
           {options.map((opt) => {
             const isSelected = opt.value === value;
+            const isOptDisabled = Boolean(opt.disabled);
             return (
               <button
                 key={opt.value}
                 type="button"
                 role="option"
                 aria-selected={isSelected}
+                aria-disabled={isOptDisabled}
+                disabled={isOptDisabled}
                 onClick={() => {
+                  if (isOptDisabled) return;
                   onChange(opt.value);
                   setOpen(false);
                 }}
-                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors cursor-pointer ${
-                  isSelected
-                    ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 font-semibold'
-                    : 'text-stone-700 dark:text-slate-200 hover:bg-stone-100 dark:hover:bg-slate-800/80'
+                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                  isOptDisabled
+                    ? 'opacity-50 cursor-not-allowed text-stone-400 dark:text-slate-500'
+                    : isSelected
+                      ? 'cursor-pointer bg-amber-500/15 text-amber-800 dark:text-amber-300 font-semibold'
+                      : 'cursor-pointer text-stone-700 dark:text-slate-200 hover:bg-stone-100 dark:hover:bg-slate-800/80'
                 }`}
               >
                 <span className="flex min-w-0 flex-1 items-center gap-2">

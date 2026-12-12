@@ -1335,9 +1335,23 @@ test('estimateSpeechDurationSec reflects crisp +8% recap narration speed and Fre
   app.use(
     '/api/original-recap',
     createOriginalRecapRouter({
-      authorizeCreditRun: () => {
+      authorizeCreditRun: (_req, { durationSec }) => {
         creditAuthCalled = true;
-        return { ok: false, status: 402, error: 'Should not run in Free Mode' };
+        if (durationSec > 152) {
+          return { ok: false, status: 403, isFreeTier: true, tier: 'free', error: 'Duration > 2:30' };
+        }
+        return {
+          ok: true,
+          userId: 'free_tester',
+          email: 'free@test.local',
+          name: 'Free Tester',
+          requiredCredits: 0,
+          currentCredits: 0,
+          isFreeTier: true,
+          tier: 'free',
+          freeRemaining: 5,
+          suppressTelegram: true
+        };
       }
     })
   );
@@ -1360,7 +1374,18 @@ test('estimateSpeechDurationSec reflects crisp +8% recap narration speed and Fre
     const json = (await res.json()) as { ok: boolean; jobId?: string };
     assert.equal(json.ok, true);
     assert.ok(json.jobId);
-    assert.equal(creditAuthCalled, false);
+    assert.equal(creditAuthCalled, true);
+
+    const overDurRes = await fetch(`http://127.0.0.1:${port}/api/original-recap/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        localUploadId: 'free_mode_long_clip.mp4',
+        billingMode: 'free',
+        sourceDurationSec: 200
+      })
+    });
+    assert.equal(overDurRes.status, 403);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

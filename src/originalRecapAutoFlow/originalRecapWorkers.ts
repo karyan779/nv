@@ -4,7 +4,10 @@ import path from 'path';
 import crypto from 'crypto';
 import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
-import { resolveBrandGridCoords } from '../utils/recapEngine.ts';
+import {
+  formatVoiceLineProgressLabel,
+  resolveBrandGridCoords
+} from '../utils/recapEngine.ts';
 import { parseGeminiApiKeyList } from './geminiKeyPoolRotator.ts';
 import {
   ORIGINAL_RECAP_FLOW_STAGES,
@@ -2196,12 +2199,13 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
         )
       : [];
 
+    let voiceDoneLines = 0;
+    const voiceTotalLines = validMatchedPairs.length;
+
     updateFlowStage(
       8,
       'running',
-      useBatchedGeminiProTts
-        ? `Synthesizing Gemini Pro Voice across ${validMatchedPairs.length} sentences in ${ttsBatches.length} smart batches (workers=${effectiveTtsConcurrency})...`
-        : `Synthesizing TTS across ${validMatchedPairs.length} sentences (${validatedVoice.ttsEngine}, workers=${ttsWorkerLimit})...`
+      formatVoiceLineProgressLabel(0, voiceTotalLines)
     );
 
     const ttsManager = new WorkerManager({
@@ -2363,6 +2367,8 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
               }
               batchOut.push(await postProcessRawSentenceAudio(b.pair, synth, b.tempoWavPath));
             }
+            voiceDoneLines = Math.min(voiceTotalLines, voiceDoneLines + batchItems.length);
+            updateFlowStage(8, 'running', formatVoiceLineProgressLabel(voiceDoneLines, voiceTotalLines));
             return batchOut;
           }
         };
@@ -2441,7 +2447,10 @@ Re-write and expand the FULL chronological narration covering the ENTIRE ${probe
               destWavPath: rawWavPath
             });
 
-            return postProcessRawSentenceAudio(pair, synth, tempoWavPath);
+            const out = await postProcessRawSentenceAudio(pair, synth, tempoWavPath);
+            voiceDoneLines = Math.min(voiceTotalLines, voiceDoneLines + 1);
+            updateFlowStage(8, 'running', formatVoiceLineProgressLabel(voiceDoneLines, voiceTotalLines));
+            return out;
           }
         };
       });

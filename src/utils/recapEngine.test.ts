@@ -108,6 +108,16 @@ import {
   ORIGINAL_FLOW_SCRIPT_STYLE_GUIDELINES,
   resolveRecapNarrationToneDef,
   buildEnhancedRecapSystemPrompt,
+  formatVoiceLineProgressLabel,
+  isDurationAllowedForTier,
+  pickDubActiveJobOnReload,
+  sanitizeRecapEffectsForTier,
+  sanitizeDeepRecapEditConfigForTier,
+  isSyntheticTestAccount,
+  formatTelegramUserContactLine,
+  getStudioSettingsTabs,
+  DEFAULT_DEEPRECAP_EDIT_CONFIG,
+  type DeepRecapEditConfig,
   type ScriptStyleId
 } from './recapEngine.ts';
 
@@ -170,7 +180,7 @@ test('clampBlurRegion prevents out-of-bounds watermark boxes', () => {
 
 test('calculateCreditCost computes flat 1 credit per 1:10 (70 seconds) across all AI voices, and 0 for free recap', () => {
   assert.equal(FREE_DAILY_VIDEO_LIMIT, 5);
-  assert.equal(FREE_MAX_DURATION_SEC, 160);
+  assert.equal(FREE_MAX_DURATION_SEC, 150);
   assert.equal(CREDIT_SECONDS_PER_UNIT, 70);
 
   assert.equal(calculateCreditCost(45, true), 0);
@@ -2185,5 +2195,160 @@ test('Plan tiers, 2/5/10 Gemini API key caps, 7-minute Pro Dub limit, and strict
   assert.deepEqual(cleaned, ['AIzaSyTestKey00001', 'AIzaSyTestKey00002']);
 });
 
+test('Live voice line progress formatter, 2:30 (150s) Free duration guard, and progress message sanitizer work cleanly', () => {
+  assert.equal(FREE_DAILY_VIDEO_LIMIT, 5);
+  assert.equal(FREE_MAX_DURATION_SEC, 150);
 
+  assert.equal(
+    formatVoiceLineProgressLabel(3, 12, 'my'),
+    'အသံသွင်းနေပါသည် (3/12 ကြောင်း)...'
+  );
+  assert.equal(
+    formatVoiceLineProgressLabel(18, 12, 'en'),
+    'Generating voiceover (12/12 lines)...'
+  );
+  assert.equal(formatVoiceLineProgressLabel(0, 0, 'my'), 'အသံသွင်းနေပါသည်...');
+
+  assert.equal(
+    sanitizeRecapProgressMessage('အသံသွင်းနေပါသည် (5/14 ကြောင်း)...'),
+    'အသံသွင်းနေပါသည် (5/14 ကြောင်း)...'
+  );
+  assert.equal(
+    sanitizeRecapProgressMessage('Gemini quota reached switching to backup model'),
+    'Processing script...'
+  );
+
+  assert.equal(isDurationAllowedForTier(150, 'free', false), true);
+  assert.equal(isDurationAllowedForTier(152, 'free', false), true);
+  assert.equal(isDurationAllowedForTier(155, 'free', false), false);
+  assert.equal(isDurationAllowedForTier(600, 'free', true), true);
+  assert.equal(isDurationAllowedForTier(600, 'pro', false), true);
+  assert.equal(isDurationAllowedForTier(420, 'pro', false, { isDubVideo: true }), true);
+  assert.equal(isDurationAllowedForTier(425, 'pro', false, { isDubVideo: true }), false);
+});
+
+test('Dub reload active job picker, Pro Mod Free Edit locks, synthetic test filter, and Telegram contact formatter work accurately', () => {
+  // 1) Dub Video Recap reload only restores an actively RUNNING job (never old COMPLETED/ERROR/CANCELLED jobs)
+  assert.equal(
+    pickDubActiveJobOnReload([
+      { id: 'dub-old-1', status: 'COMPLETED' },
+      { id: 'dub-old-2', status: 'ERROR' }
+    ]),
+    null
+  );
+  assert.equal(
+    pickDubActiveJobOnReload([
+      { id: 'dub-old-1', status: 'COMPLETED' },
+      { id: 'dub-live-2', status: 'RUNNING' }
+    ])?.id,
+    'dub-live-2'
+  );
+  assert.equal(pickDubActiveJobOnReload(null), null);
+
+  // 2) Unified Pro Mod Edit locks strip Paid Edit effects & framing edits for Free users while preserving aspectRatio
+  const unlockedEffects = sanitizeRecapEffectsForTier(
+    {
+      outputHD: true,
+      zoom: true,
+      mirror: true,
+      colorShift: true,
+      colorShiftPreset: 'cinema_teal',
+      crop: true,
+      grain: true,
+      pitchShift: true
+    },
+    false
+  );
+  assert.equal(unlockedEffects.outputHD, true);
+  assert.equal(unlockedEffects.mirror, true);
+
+  const lockedEffects = sanitizeRecapEffectsForTier(unlockedEffects, true);
+  assert.deepEqual(lockedEffects, {
+    outputHD: false,
+    zoom: false,
+    mirror: false,
+    colorShift: false,
+    colorShiftPreset: 'cinema_teal',
+    crop: false,
+    grain: false,
+    pitchShift: false
+  });
+
+  const sampleEditConfig: DeepRecapEditConfig = {
+    ...DEFAULT_DEEPRECAP_EDIT_CONFIG,
+    fitMode: 'crop',
+    focus: 'bottom',
+    padSize: 1.35,
+    padX: 40,
+    padY: -30,
+    frameZoom: 125,
+    coverSubtitleBand: {
+      ...DEFAULT_DEEPRECAP_EDIT_CONFIG.coverSubtitleBand,
+      enabled: true
+    },
+    watermarkText: {
+      ...DEFAULT_DEEPRECAP_EDIT_CONFIG.watermarkText,
+      enabled: true,
+      text: 'TTAK'
+    },
+    brandLogo: {
+      ...DEFAULT_DEEPRECAP_EDIT_CONFIG.brandLogo,
+      enabled: true
+    },
+    timedBlurs: [{ id: 'tb1', startSec: 1, endSec: 5, x: 10, y: 10, width: 20, height: 10, blurStrength: 20 }],
+    timedTexts: [{ id: 'tt1', startSec: 1, endSec: 5, text: 'Ad', x: 50, y: 20, color: '#ffffff', bgColor: '', fontSize: 24 }],
+    captionTextColor: '#ffe600',
+    captionOutlineWidth: 5
+  };
+  const unlockedEdit = sanitizeDeepRecapEditConfigForTier(sampleEditConfig, false);
+  assert.equal(unlockedEdit.fitMode, 'crop');
+  assert.equal(unlockedEdit.watermarkText.enabled, true);
+
+  const lockedEdit = sanitizeDeepRecapEditConfigForTier(sampleEditConfig, true);
+  assert.equal(lockedEdit.fitMode, 'pad');
+  assert.equal(lockedEdit.focus, 'center');
+  assert.equal(lockedEdit.padSize, 1.0);
+  assert.equal(lockedEdit.padX, 0);
+  assert.equal(lockedEdit.padY, 0);
+  assert.equal(lockedEdit.frameZoom, 100);
+  assert.equal(lockedEdit.coverSubtitleBand.enabled, false);
+  assert.equal(lockedEdit.watermarkText.enabled, false);
+  assert.equal(lockedEdit.brandLogo.enabled, false);
+  assert.equal(lockedEdit.timedBlurs?.length, 0);
+  assert.equal(lockedEdit.timedTexts?.length, 0);
+  assert.equal(lockedEdit.captionTextColor, '');
+  assert.equal(lockedEdit.captionOutlineWidth, 3);
+
+  // 3) Synthetic Playwright/test accounts are blocked from Telegram notifications and user persistence
+  assert.equal(
+    isSyntheticTestAccount('UID-55015', 'pw_sub_1796960009069@example.com', 'pw_sub_1796960009069'),
+    true
+  );
+  assert.equal(isSyntheticTestAccount('UID-100', 'freetest_abc@gmail.com', 'Tester'), true);
+  assert.equal(isSyntheticTestAccount('UID-101', 'user@ttakb.site', 'Demo'), true);
+  assert.equal(isSyntheticTestAccount('test-user-99', 'real@gmail.com', 'Real'), true);
+  assert.equal(isSyntheticTestAccount('UID-102', 'myaungmya@gmail.com', 'Mg Mg'), false);
+
+  // 4) Telegram bot contact line clearly labels Google Gmail vs Telegram Chat ID vs Email
+  assert.equal(
+    formatTelegramUserContactLine({ email: 'mgmg@gmail.com', provider: 'google' }),
+    '📧 Google Gmail: mgmg@gmail.com'
+  );
+  assert.equal(
+    formatTelegramUserContactLine({ email: 'tg_987654321@telegram.ttak', provider: 'telegram', telegramChatId: '987654321' }),
+    '📱 Telegram Chat ID: 987654321 (Gmail မရှိပါ)'
+  );
+  assert.equal(
+    formatTelegramUserContactLine({ email: 'creator@outlook.com', provider: 'password' }),
+    '📧 Gmail / Email: creator@outlook.com'
+  );
+
+  // 5) Burmese Subtitles Only Mod excludes Voice/Recap settings tab and opens directly on Captions
+  const captionsOnlyTabs = getStudioSettingsTabs(true).map((t) => t.id);
+  assert.deepEqual(captionsOnlyTabs, ['captions', 'video', 'extra']);
+  assert.equal(captionsOnlyTabs.includes('voice'), false);
+
+  const fullRecapTabs = getStudioSettingsTabs(false).map((t) => t.id);
+  assert.deepEqual(fullRecapTabs, ['video', 'voice', 'captions', 'extra']);
+});
 

@@ -6,7 +6,11 @@ import { execFile, execFileSync } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import { Modality, type GoogleGenAI } from '@google/genai';
-import { isApiKeyQuotaOrLimitError, resolveBrandGridCoords } from '../utils/recapEngine.ts';
+import {
+  formatVoiceLineProgressLabel,
+  isApiKeyQuotaOrLimitError,
+  resolveBrandGridCoords
+} from '../utils/recapEngine.ts';
 import {
   executeOriginalRecapWithGeminiKeyPool,
   isModelFallbackEligibleError,
@@ -2474,7 +2478,9 @@ Expand the chronological narration to cover the ENTIRE ${probe.durationSec.toFix
     // ------------------------------------------------------------------------
     // STEP 8: Generate sentence-by-sentence voiceover
     // ------------------------------------------------------------------------
-    updateStage(8, 'running', `Synthesizing voiceover for ${validMatchedPairs.length} sentences...`);
+    let voiceDoneCount = 0;
+    const voiceTotalCount = validMatchedPairs.length;
+    updateStage(8, 'running', formatVoiceLineProgressLabel(0, voiceTotalCount));
     const rawVoiceClips: Array<{
       sentence: GeneratedSentenceItem;
       match: SceneMatchItem;
@@ -2504,6 +2510,8 @@ Expand the chronological narration to cover the ENTIRE ${probe.durationSec.toFix
           rawWavPath: ttsOut.wavPath,
           rawDurationSec: ttsOut.durationSec
         });
+        voiceDoneCount += 1;
+        updateStage(8, 'running', formatVoiceLineProgressLabel(voiceDoneCount, voiceTotalCount));
       } catch (ttsErr) {
         throw new Error(
           `TTS failure on sentence #${pair.sentence.index}: ${ttsErr instanceof Error ? ttsErr.message : String(ttsErr)}`

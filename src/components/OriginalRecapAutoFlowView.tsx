@@ -30,7 +30,8 @@ import {
   Minus,
   Plus,
   Link2,
-  ArrowRight
+  ArrowRight,
+  Lock
 } from 'lucide-react';
 import {
   ORIGINAL_RECAP_FLOW_STAGES,
@@ -47,6 +48,7 @@ import {
   resolveOriginalRecapVoiceSpec,
   buildSeriesContinuityFromCompletedResult,
   sanitizeSeriesContinuityContext,
+  sanitizeOriginalRecapInputForTier,
   type OriginalRecapCategory,
   type NarrationTone,
   type ScriptStyle,
@@ -72,9 +74,15 @@ import {
   CAPTION_COLOR_PRESETS,
   BURMESE_FONT_STYLES,
   COLOR_SHIFT_PRESETS,
+  FREE_DAILY_VIDEO_LIMIT,
+  FREE_MAX_DURATION_SEC,
+  FREE_BURMESE_FONT_ID,
+  isDurationAllowedForTier,
+  formatDuration,
   getVoicePreviewSampleText,
   resolveBurmeseFontMeta,
   resolveSubtitleFontMeta,
+  type UserPlanTier,
   type AspectRatioMode,
   type FramingFitMode,
   type ColorShiftPresetId,
@@ -183,6 +191,13 @@ type SettingsTab = 'story' | 'editing' | 'subtitles';
 
 export interface OriginalRecapAutoFlowViewProps {
   uiLang: 'my' | 'en';
+  userTier?: UserPlanTier;
+  isFreeTier?: boolean;
+  isOwnerAdmin?: boolean;
+  freeRemaining?: number;
+  freeLimit?: number;
+  onFreeUsageConsumed?: (remaining?: number) => void;
+  onNavigateToWallet?: () => void;
 }
 
 async function parseJsonResponseSafe<T>(res: Response): Promise<T | null> {
@@ -382,8 +397,20 @@ const WORKER_CONTROL_ITEMS: ReadonlyArray<{
 ];
 
 export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps> = ({
-  uiLang
+  uiLang,
+  userTier = 'free',
+  isFreeTier: isFreeTierProp,
+  isOwnerAdmin = false,
+  freeRemaining,
+  freeLimit,
+  onFreeUsageConsumed,
+  onNavigateToWallet
 }) => {
+  const effectiveIsFreeTier =
+    typeof isFreeTierProp === 'boolean' ? isFreeTierProp : !isOwnerAdmin && userTier === 'free';
+  const effectiveFreeLimit = Math.max(1, freeLimit ?? FREE_DAILY_VIDEO_LIMIT);
+  const effectiveFreeRemaining = Math.max(0, freeRemaining ?? effectiveFreeLimit);
+
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const bgmInputRef = useRef<HTMLInputElement | null>(null);
   const sfxInputRef = useRef<HTMLInputElement | null>(null);
@@ -558,6 +585,28 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
       active = false;
     };
   }, []);
+
+  // Enforce Free Mode feature locks cleanly whenever tier switches to Free
+  useEffect(() => {
+    if (!effectiveIsFreeTier) return;
+    setTargetLanguage('Burmese');
+    setSubtitleLanguage('Burmese');
+    setTargetLength((prev) => (prev === 'Long' ? 'Medium' : prev));
+    setTargetDurationSec((prev) => Math.max(5, Math.min(FREE_MAX_DURATION_SEC, prev)));
+    setVoiceId((prev) => {
+      const opt = PRO_DIRECTOR_VOICE_OPTIONS.find((v) => v.id === prev);
+      return opt?.tier === 'free' ? prev : 'male';
+    });
+    setSubtitleFontStyle(FREE_BURMESE_FONT_ID);
+    setOutputHD(false);
+    setExportOutputHD(false);
+    setZoomEffect(false);
+    setWatermarkText((prev) => ({ ...prev, enabled: false, text: '' }));
+    setBrandLogo((prev) => ({ ...prev, enabled: false, dataUrl: undefined }));
+    setTimedBlurs([]);
+    setTimedTexts([]);
+    setSeriesContinuity(null);
+  }, [effectiveIsFreeTier]);
 
   const videoPreviewUrlRef = useRef<string>('');
   const fileSelectionIdRef = useRef<number>(0);
@@ -838,10 +887,14 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
           logs?: string[];
           outputVideoUrl?: string;
           remainingCredits?: number;
+          freeRemainingAfter?: number;
           result?: OriginalRecapResult;
           error?: string;
         }>(stRes);
         if (!stRes.ok || !stData?.ok || !isMountedRef.current) return;
+        if (typeof stData.freeRemainingAfter === 'number') {
+          onFreeUsageConsumed?.(stData.freeRemainingAfter);
+        }
 
         if (Array.isArray(stData.stages)) {
           setStages(stData.stages);
@@ -1204,6 +1257,24 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
       currentTargetDurationSec: targetDurationSecRef.current,
       userManuallyEdited: userManuallyEditedDurationRef.current
     });
+    if (effectiveIsFreeTier) {
+      const clampedDur = Math.max(5, Math.min(FREE_MAX_DURATION_SEC, plan.targetDurationSec));
+      setTargetDurationSec(clampedDur);
+      setTargetLength(plan.targetLength === 'Long' ? 'Medium' : plan.targetLength);
+      setAutoMatchedDurationLabel(
+        dur > FREE_MAX_DURATION_SEC
+          ? `${plan.badgeLabel} · Free Max ${formatDuration(FREE_MAX_DURATION_SEC)}`
+          : plan.badgeLabel
+      );
+      if (!isDurationAllowedForTier(dur, 'free', false)) {
+        setValidationError(
+          uiLang === 'my'
+            ? `Free Mode တွင် ဗီဒီယိုအရှည် ${formatDuration(FREE_MAX_DURATION_SEC)} (2:30 မိနစ်) ထိသာ တင်နိုင်ပါသည် (လက်ရှိ ${formatDurationMinSec(dur)})။`
+            : `Free Mode supports videos up to ${formatDuration(FREE_MAX_DURATION_SEC)} (2:30 min). Uploaded video is ${formatDurationMinSec(dur)}.`
+        );
+      }
+      return;
+    }
     setTargetDurationSec(plan.targetDurationSec);
     setTargetLength(plan.targetLength);
     setAutoMatchedDurationLabel(plan.badgeLabel);
@@ -1413,6 +1484,18 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
     }
     if (isLoadingVoicePreview) return;
 
+    if (effectiveIsFreeTier) {
+      const selectedVoice = PRO_DIRECTOR_VOICE_OPTIONS.find((v) => v.id === voiceId);
+      if (!selectedVoice || selectedVoice.tier !== 'free') {
+        setVoicePreviewError(
+          uiLang === 'my'
+            ? 'Studio Pro အသံများသည် Paid Mode တွင်သာ အသုံးပြုနိုင်ပါသည်။'
+            : 'Studio Pro voices require Paid Mode.'
+        );
+        return;
+      }
+    }
+
     const spec = resolveOriginalRecapVoiceSpec(voiceId, targetLanguage);
     const sampleGender =
       spec.voiceGender === 'male' ||
@@ -1559,6 +1642,28 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
       return;
     }
 
+    if (effectiveIsFreeTier && effectiveFreeRemaining <= 0) {
+      setValidationError(
+        uiLang === 'my'
+          ? `ယနေ့အတွက် Free Mode ဗီဒီယို ${effectiveFreeLimit} ပုဒ် ပြည့်သွားပါပြီ (Mode အားလုံးစုစုပေါင်း ၁ ရက် ${effectiveFreeLimit} ပုဒ်)။ Paid Plan သို့ Upgrade လုပ်ပြီး ဆက်သုံးနိုင်ပါသည်။`
+          : `Daily Free limit reached (${effectiveFreeLimit} videos/day shared across all modes). Upgrade to continue.`
+      );
+      return;
+    }
+
+    if (
+      effectiveIsFreeTier &&
+      sourceDurationHintSec > 0 &&
+      !isDurationAllowedForTier(sourceDurationHintSec, 'free', false)
+    ) {
+      setValidationError(
+        uiLang === 'my'
+          ? `Free Mode တွင် ဗီဒီယိုအရှည် ${formatDuration(FREE_MAX_DURATION_SEC)} (2:30 မိနစ်) ထိသာ အသုံးပြုနိုင်ပါသည်။`
+          : `Free Mode supports videos up to ${formatDuration(FREE_MAX_DURATION_SEC)} (2:30 min).`
+      );
+      return;
+    }
+
     const savedUserKeys = loadFreeUserApiKeys();
     const hasOwnGeminiKey = Boolean(
       savedUserKeys.geminiKey && savedUserKeys.geminiKey.trim().length >= 12
@@ -1595,7 +1700,7 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
     }, 60);
 
     try {
-      // High-speed Cloudflare R2 Direct Upload with automatic 6MB chunked local-direct fallback
+      // High-speed Cloudflare R2 Direct Upload for Paid users; direct chunked local stream for Free users
       const uploadRes = await uploadVideoDirect(
         selectedVideoFile,
         (pct, detail) => {
@@ -1603,7 +1708,7 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
           setUploadProgressText(detail);
         },
         'recap',
-        true
+        !effectiveIsFreeTier
       );
 
       let bgmInput: string | undefined;
@@ -1660,51 +1765,62 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
         timedTexts
       };
 
+      const rawInputPayload = {
+        videoInput: uploadRes.localUploadId || uploadRes.r2ObjectKey || '',
+        r2ObjectKey: effectiveIsFreeTier ? undefined : uploadRes.r2ObjectKey,
+        localUploadId: uploadRes.localUploadId,
+        billingMode: (effectiveIsFreeTier ? 'free' : 'paid') as 'free' | 'paid',
+        useWorkers: useWorkersEnabled,
+        ...(useWorkersEnabled ? { workerConfig } : {}),
+        sourceDurationSec: effectiveSourceDurationSec,
+        category,
+        customCategory: category === 'Custom Topic' ? customCategory.trim() : '',
+        targetLanguage,
+        subtitleLanguage,
+        scriptStyle,
+        narrationTone,
+        targetLength,
+        targetDurationSec:
+          targetLength === 'Original'
+            ? effectiveSourceDurationSec > 0
+              ? effectiveIsFreeTier
+                ? Math.min(FREE_MAX_DURATION_SEC, Math.round(effectiveSourceDurationSec))
+                : Math.round(effectiveSourceDurationSec)
+              : undefined
+            : effectiveIsFreeTier
+              ? Math.min(FREE_MAX_DURATION_SEC, targetDurationSec)
+              : targetDurationSec,
+        originalAudioVolume,
+        backgroundMusicVolume,
+        sfxVolume,
+        voiceId,
+        aiModel,
+        subtitlesEnabled,
+        useOriginalAudio,
+        bgmInput,
+        sfxInput,
+        sfxDelayMs,
+        editSettings,
+        ...(!effectiveIsFreeTier && seriesContinuity
+          ? { seriesContinuity: sanitizeSeriesContinuityContext(seriesContinuity) }
+          : {})
+      };
+      const sanitizedPayload = sanitizeOriginalRecapInputForTier(
+        rawInputPayload,
+        effectiveIsFreeTier
+      );
+
       const startRes = await fetch('/api/original-recap/run', {
         method: 'POST',
         headers: runHeaders,
-        body: JSON.stringify({
-          videoInput: uploadRes.localUploadId || uploadRes.r2ObjectKey || '',
-          r2ObjectKey: uploadRes.r2ObjectKey,
-          localUploadId: uploadRes.localUploadId,
-          billingMode: 'free',
-          useWorkers: useWorkersEnabled,
-          ...(useWorkersEnabled ? { workerConfig } : {}),
-          sourceDurationSec: effectiveSourceDurationSec,
-          category,
-          customCategory: category === 'Custom Topic' ? customCategory.trim() : '',
-          targetLanguage,
-          subtitleLanguage,
-          scriptStyle,
-          narrationTone,
-          targetLength,
-          targetDurationSec:
-            targetLength === 'Original'
-              ? effectiveSourceDurationSec > 0
-                ? Math.round(effectiveSourceDurationSec)
-                : undefined
-              : targetDurationSec,
-          originalAudioVolume,
-          backgroundMusicVolume,
-          sfxVolume,
-          voiceId,
-          aiModel,
-          subtitlesEnabled,
-          useOriginalAudio,
-          bgmInput,
-          sfxInput,
-          sfxDelayMs,
-          editSettings,
-          ...(seriesContinuity
-            ? { seriesContinuity: sanitizeSeriesContinuityContext(seriesContinuity) }
-            : {})
-        })
+        body: JSON.stringify(sanitizedPayload)
       });
 
       const startData = await parseJsonResponseSafe<{
         ok?: boolean;
         jobId?: string;
         stages?: FlowStageStatus[];
+        freeRemainingAfter?: number;
         error?: string;
       }>(startRes);
       if (!startRes.ok || !startData?.ok || !startData?.jobId) {
@@ -1714,6 +1830,9 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
               ? `Server ချိတ်ဆက်မှု မအောင်မြင်ပါ (${startRes.status})။ ထပ်မံကြိုးစားကြည့်ပါ။`
               : `Failed to start Pro Director Flow (${startRes.status}).`)
         );
+      }
+      if (typeof startData.freeRemainingAfter === 'number') {
+        onFreeUsageConsumed?.(startData.freeRemainingAfter);
       }
 
       const jobId = startData.jobId;
@@ -1972,13 +2091,23 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
   }));
   const freeDirectorVoiceCount = PRO_DIRECTOR_VOICE_OPTIONS.filter((v) => v.tier === 'free').length;
   const proDirectorVoiceCount = PRO_DIRECTOR_VOICE_OPTIONS.length - freeDirectorVoiceCount;
-  const voiceOptions: DarkSelectOption[] = PRO_DIRECTOR_VOICE_OPTIONS.map((v) => ({
-    value: v.id,
-    label: uiLang === 'my' ? v.nameMy : v.nameEn,
-    sublabel: v.tier === 'free' ? `${v.tone} · API Key မလို` : v.tone,
-    orbGradient: v.orbGradient,
-    badge: v.tier === 'free' ? 'Free · No Key' : 'Studio'
-  }));
+  const voiceOptions: DarkSelectOption[] = PRO_DIRECTOR_VOICE_OPTIONS.map((v) => {
+    const locked = effectiveIsFreeTier && v.tier !== 'free';
+    return {
+      value: v.id,
+      label: uiLang === 'my' ? v.nameMy : v.nameEn,
+      sublabel: locked
+        ? uiLang === 'my'
+          ? 'Paid Mode တွင်သာ'
+          : 'Paid Mode only'
+        : v.tier === 'free'
+          ? `${v.tone} · API Key မလို`
+          : v.tone,
+      orbGradient: v.orbGradient,
+      badge: locked ? '🔒 Paid' : v.tier === 'free' ? 'Free · No Key' : 'Studio',
+      disabled: locked
+    };
+  });
 
   const stageProgressPercent = computeFlowProgressPercent(stages);
   const completedStagesCount = stages.filter((s) => s.status === 'completed').length;
@@ -2011,7 +2140,7 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
         ? 'ခေတ္တရပ်နားထားသည် (Paused)'
         : 'Paused'
       : activeStage
-        ? getShortStageLabel(activeStage.key, activeStage.label)
+        ? activeStage.detail || getShortStageLabel(activeStage.key, activeStage.label)
         : uploadProgressText || (uiLang === 'my' ? 'ပြင်ဆင်နေသည်...' : 'Preparing...')
     : failedStage
       ? getShortStageLabel(failedStage.key, failedStage.label)
@@ -2060,32 +2189,52 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                 Pro Director Flow
               </h2>
               <p className="text-xs text-stone-500 dark:text-slate-400">
-                {uiLang === 'my'
-                  ? 'AI ဒါရိုက်တာ အော်တိုစနစ် · Free Mode · Live Edit နှင့် အမြန်တင်စနစ်'
-                  : 'AI Director Auto Pipeline · Free Mode · Live Edit & Fast Upload'}
+                {effectiveIsFreeTier
+                  ? uiLang === 'my'
+                    ? `Free Mode (${effectiveFreeRemaining}/${effectiveFreeLimit} ကျန် · Max 2:30m) · Paid ဖန်ရှင်များ Lock ချထားသည်`
+                    : `Free Mode (${effectiveFreeRemaining}/${effectiveFreeLimit} left today · Max 2:30m) · Paid features locked`
+                  : uiLang === 'my'
+                    ? 'AI ဒါရိုက်တာ အော်တိုစနစ် · Pro Mode · Live Edit နှင့် အမြန်တင်စနစ်'
+                    : 'AI Director Auto Pipeline · Pro Mode · Live Edit & Fast Upload'}
               </p>
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={handleRunDirectorFlow}
-            disabled={isRunning}
-            className="inline-flex items-center justify-center gap-2 rounded-xl bg-amber-500 hover:bg-amber-400 active:scale-[0.99] px-4 py-2.5 text-xs font-extrabold text-slate-950 transition-all cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
-          >
-            {isRunning ? (
-              <Loader2 className="size-3.5 animate-spin" />
-            ) : (
-              <Play className="size-3.5 fill-slate-950" />
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {effectiveIsFreeTier && onNavigateToWallet && (
+              <button
+                type="button"
+                data-testid="director-upgrade-btn"
+                onClick={() => {
+                  playUiSound('tap');
+                  onNavigateToWallet();
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 px-3 py-2 text-xs font-bold text-amber-700 dark:text-amber-300 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Sparkles className="size-3.5" />
+                <span>{uiLang === 'my' ? 'Paid ဖွင့်မည်' : 'Upgrade'}</span>
+              </button>
             )}
-            <span>
-              {isRunning
-                ? `${progressPercent}%`
-                : uiLang === 'my'
-                  ? 'စတင်ထုတ်လုပ်မည်'
-                  : 'Start Pro Director'}
-            </span>
-          </button>
+            <button
+              type="button"
+              onClick={handleRunDirectorFlow}
+              disabled={isRunning}
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-amber-500 hover:bg-amber-400 active:scale-[0.99] px-4 py-2.5 text-xs font-extrabold text-slate-950 transition-all cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+            >
+              {isRunning ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Play className="size-3.5 fill-slate-950" />
+              )}
+              <span>
+                {isRunning
+                  ? `${progressPercent}%`
+                  : uiLang === 'my'
+                    ? 'စတင်ထုတ်လုပ်မည်'
+                    : 'Start Pro Director'}
+              </span>
+            </button>
+          </div>
         </div>
 
         {/* Main 2-Column Studio Workspace: Live CanvasVideoEditor (Left 7 cols) & 3-Tab Studio Controls (Right 5 cols) */}
@@ -2230,24 +2379,32 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                               { hd: false, label: '720p' },
                               { hd: true, label: '1080p HD' }
                             ] as const
-                          ).map((q) => (
-                            <button
-                              key={q.label}
-                              type="button"
-                              disabled={isExportingSize || isDownloadingMp4}
-                              onClick={() => {
-                                playUiSound('select');
-                                setExportOutputHD(q.hd);
-                              }}
-                              className={`rounded-md px-2.5 py-1 text-[10px] font-bold transition-colors cursor-pointer ${
-                                exportOutputHD === q.hd
-                                  ? 'bg-teal-500 text-slate-950'
-                                  : 'text-stone-600 dark:text-slate-300'
-                              }`}
-                            >
-                              {q.label}
-                            </button>
-                          ))}
+                          ).map((q) => {
+                            const lockedHd = effectiveIsFreeTier && q.hd;
+                            return (
+                              <button
+                                key={q.label}
+                                type="button"
+                                disabled={isExportingSize || isDownloadingMp4 || lockedHd}
+                                title={lockedHd ? (uiLang === 'my' ? 'Paid Mode တွင်သာ' : 'Paid Mode only') : undefined}
+                                onClick={() => {
+                                  if (lockedHd) return;
+                                  playUiSound('select');
+                                  setExportOutputHD(q.hd);
+                                }}
+                                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[10px] font-bold transition-colors ${
+                                  lockedHd
+                                    ? 'opacity-50 cursor-not-allowed text-stone-400 dark:text-slate-500'
+                                    : exportOutputHD === q.hd
+                                      ? 'cursor-pointer bg-teal-500 text-slate-950'
+                                      : 'cursor-pointer text-stone-600 dark:text-slate-300'
+                                }`}
+                              >
+                                {lockedHd && <Lock className="size-2.5" />}
+                                <span>{q.label}</span>
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
 
@@ -2353,14 +2510,20 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                   <button
                     type="button"
                     data-testid="director-continue-next-part-btn"
+                    disabled={effectiveIsFreeTier}
                     onClick={handleContinueNextPartFromResult}
-                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-teal-500/50 bg-teal-500/10 hover:bg-teal-500/20 px-3.5 py-2 text-xs font-bold text-teal-700 dark:text-teal-300 transition-colors cursor-pointer"
+                    className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold transition-colors ${
+                      effectiveIsFreeTier
+                        ? 'border-stone-200 dark:border-slate-700 bg-stone-100 dark:bg-slate-800/50 text-stone-400 dark:text-slate-500 opacity-60 cursor-not-allowed'
+                        : 'border-teal-500/50 bg-teal-500/10 hover:bg-teal-500/20 text-teal-700 dark:text-teal-300 cursor-pointer'
+                    }`}
                   >
-                    <ArrowRight className="size-3.5" />
+                    {effectiveIsFreeTier ? <Lock className="size-3.5" /> : <ArrowRight className="size-3.5" />}
                     <span>
                       {uiLang === 'my'
                         ? `Part ${(seriesContinuity ? seriesContinuity.partNumber : 1) + 1} ဆက်လုပ်မည်`
                         : `Continue Part ${(seriesContinuity ? seriesContinuity.partNumber : 1) + 1}`}
+                      {effectiveIsFreeTier ? ' (Paid)' : ''}
                     </span>
                   </button>
                   {isAndroidOnDeviceRenderAvailable() && (
@@ -2411,7 +2574,7 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                         ? result.subtitleTimeline[result.subtitleTimeline.length - 1]?.endSec || 30
                         : 30
                     }
-                    isFreeMode={false}
+                    isFreeMode={effectiveIsFreeTier}
                     modeTag="pro_director"
                     variant="inline"
                     onMergedVideoReady={(mergedUrl, meta) => {
@@ -2580,14 +2743,20 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                     <button
                       type="button"
                       data-testid="director-side-continue-next-part-btn"
+                      disabled={effectiveIsFreeTier}
                       onClick={handleContinueNextPartFromResult}
-                      className="inline-flex flex-1 min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-teal-600 hover:bg-teal-500 px-3.5 py-2 text-xs font-extrabold text-white transition-colors cursor-pointer"
+                      className={`inline-flex flex-1 min-h-[38px] items-center justify-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-extrabold transition-colors ${
+                        effectiveIsFreeTier
+                          ? 'bg-stone-200 dark:bg-slate-800 text-stone-400 dark:text-slate-500 opacity-60 cursor-not-allowed'
+                          : 'bg-teal-600 hover:bg-teal-500 text-white cursor-pointer'
+                      }`}
                     >
-                      <ArrowRight className="size-3.5" />
+                      {effectiveIsFreeTier ? <Lock className="size-3.5" /> : <ArrowRight className="size-3.5" />}
                       <span>
                         {uiLang === 'my'
                           ? `Part ${(seriesContinuity ? seriesContinuity.partNumber : 1) + 1} ဗီဒီယို ဆက်လုပ်မည်`
                           : `Start Part ${(seriesContinuity ? seriesContinuity.partNumber : 1) + 1} Video`}
+                        {effectiveIsFreeTier ? ' (Paid)' : ''}
                       </span>
                     </button>
                     <button
@@ -2753,9 +2922,9 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                         <button
                           type="button"
                           data-testid="director-series-mode-continue"
-                          disabled={isRunning}
+                          disabled={isRunning || effectiveIsFreeTier}
                           onClick={() => {
-                            if (seriesContinuity) return;
+                            if (effectiveIsFreeTier || seriesContinuity) return;
                             if (lastCompletedContinuity) {
                               applySeriesContinuitySnapshot(lastCompletedContinuity, false);
                             } else {
@@ -2769,20 +2938,25 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                               setSeriesDetailsOpen(true);
                             }
                           }}
-                          className={`min-h-[30px] rounded-md px-2.5 text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 ${
-                            seriesContinuity
-                              ? 'bg-teal-600 text-white font-bold'
-                              : 'text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white'
+                          className={`inline-flex items-center gap-1 min-h-[30px] rounded-md px-2.5 text-[11px] font-semibold whitespace-nowrap transition-colors disabled:opacity-50 ${
+                            effectiveIsFreeTier
+                              ? 'cursor-not-allowed text-stone-400 dark:text-slate-500'
+                              : seriesContinuity
+                                ? 'cursor-pointer bg-teal-600 text-white font-bold'
+                                : 'cursor-pointer text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white'
                           }`}
                         >
-                          {uiLang === 'my'
-                            ? `Part ${seriesContinuity ? seriesContinuity.partNumber : lastCompletedContinuity ? lastCompletedContinuity.partNumber : 2} အဆက်`
-                            : `Part ${seriesContinuity ? seriesContinuity.partNumber : lastCompletedContinuity ? lastCompletedContinuity.partNumber : 2}+`}
+                          {effectiveIsFreeTier && <Lock className="size-2.5" />}
+                          <span>
+                            {uiLang === 'my'
+                              ? `Part ${seriesContinuity ? seriesContinuity.partNumber : lastCompletedContinuity ? lastCompletedContinuity.partNumber : 2} အဆက်`
+                              : `Part ${seriesContinuity ? seriesContinuity.partNumber : lastCompletedContinuity ? lastCompletedContinuity.partNumber : 2}+`}
+                          </span>
                         </button>
                       </div>
                     </div>
 
-                    {!seriesContinuity && lastCompletedContinuity && (
+                    {!effectiveIsFreeTier && !seriesContinuity && lastCompletedContinuity && (
                       <button
                         type="button"
                         data-testid="director-restore-last-part-btn"
@@ -3031,16 +3205,25 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                     <DarkSelectMenu
                       id="orig-language-select"
                       testId="director-language-select"
-                      label={uiLang === 'my' ? 'ဇာတ်ညွှန်း/အသံ ဘာသာစကား' : 'Voice & Script Language'}
+                      label={
+                        effectiveIsFreeTier
+                          ? uiLang === 'my'
+                            ? 'ဘာသာစကား (Free: Burmese 🔒)'
+                            : 'Language (Free: Burmese 🔒)'
+                          : uiLang === 'my'
+                            ? 'ဇာတ်ညွှန်း/အသံ ဘာသာစကား'
+                            : 'Voice & Script Language'
+                      }
                       value={targetLanguage}
                       options={languageOptions}
                       onChange={(val) => {
+                        if (effectiveIsFreeTier) return;
                         setTargetLanguage(val);
                         if (!userCustomizedSubtitleLangRef.current) {
                           setSubtitleLanguage(val);
                         }
                       }}
-                      disabled={isRunning}
+                      disabled={isRunning || effectiveIsFreeTier}
                     />
                   </div>
 
@@ -3138,21 +3321,24 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                       <div className="grid grid-cols-2 gap-1 rounded-xl border border-stone-200 dark:border-slate-700/80 bg-stone-50 dark:bg-[#111722] p-1 sm:grid-cols-4">
                         {TARGET_LENGTHS.map((l) => {
                           const active = targetLength === l.id;
+                          const lockedLength = effectiveIsFreeTier && l.id === 'Long';
                           return (
                             <button
                               key={l.id}
                               type="button"
                               data-testid={`director-target-length-${l.id.toLowerCase()}`}
-                              disabled={isRunning}
+                              disabled={isRunning || lockedLength}
                               onClick={() => {
+                                if (lockedLength) return;
                                 playUiSound('select');
                                 userManuallyEditedDurationRef.current = true;
                                 setTargetLength(l.id);
+                                const capMax = effectiveIsFreeTier ? FREE_MAX_DURATION_SEC : 1800;
                                 if (l.id === 'Original') {
                                   if (sourceDurationHintSec > 0) {
                                     const origSec = Math.max(
                                       5,
-                                      Math.min(1800, Math.round(sourceDurationHintSec))
+                                      Math.min(capMax, Math.round(sourceDurationHintSec))
                                     );
                                     setTargetDurationSec(origSec);
                                     setAutoMatchedDurationLabel(
@@ -3164,13 +3350,14 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                                     );
                                   }
                                 } else {
-                                  const nextSec =
+                                  const rawNextSec =
                                     sourceDurationHintSec > 0
                                       ? Math.min(
                                           l.defaultDurationSec,
                                           Math.max(5, Math.round(sourceDurationHintSec))
                                         )
                                       : l.defaultDurationSec;
+                                  const nextSec = Math.min(capMax, rawNextSec);
                                   setTargetDurationSec(nextSec);
                                   setAutoMatchedDurationLabel(
                                     sourceDurationHintSec > 0
@@ -3179,13 +3366,16 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                                   );
                                 }
                               }}
-                              className={`min-h-[30px] rounded-lg px-1.5 text-[11px] font-semibold transition-colors cursor-pointer ${
-                                active
-                                  ? 'bg-amber-500 text-slate-950 font-bold'
-                                  : 'text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white'
+                              className={`inline-flex items-center justify-center gap-1 min-h-[30px] rounded-lg px-1.5 text-[11px] font-semibold transition-colors ${
+                                lockedLength
+                                  ? 'opacity-45 cursor-not-allowed text-stone-400 dark:text-slate-500'
+                                  : active
+                                    ? 'cursor-pointer bg-amber-500 text-slate-950 font-bold'
+                                    : 'cursor-pointer text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white'
                               }`}
                             >
-                              {uiLang === 'my' && l.labelMy ? l.labelMy : l.label}
+                              {lockedLength && <Lock className="size-2.5 shrink-0" />}
+                              <span>{uiLang === 'my' && l.labelMy ? l.labelMy : l.label}</span>
                             </button>
                           );
                         })}
@@ -3198,7 +3388,13 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                           htmlFor="orig-target-dur-input"
                           className="block text-[11px] font-semibold text-stone-600 dark:text-slate-300"
                         >
-                          {uiLang === 'my' ? 'ကြာချိန် (စက္ကန့်)' : 'Duration (sec)'}
+                          {uiLang === 'my'
+                            ? effectiveIsFreeTier
+                              ? 'ကြာချိန် (စက္ကန့် · Max 150s)'
+                              : 'ကြာချိန် (စက္ကန့်)'
+                            : effectiveIsFreeTier
+                              ? 'Duration (sec · Max 150s)'
+                              : 'Duration (sec)'}
                         </label>
                         {autoMatchedDurationLabel && (
                           <span
@@ -3213,12 +3409,15 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                         id="orig-target-dur-input"
                         type="number"
                         min={5}
-                        max={1800}
+                        max={effectiveIsFreeTier ? FREE_MAX_DURATION_SEC : 1800}
                         value={targetDurationSec}
                         onChange={(e) => {
                           userManuallyEditedDurationRef.current = true;
                           setAutoMatchedDurationLabel('');
-                          setTargetDurationSec(Math.max(5, Number(e.target.value) || 5));
+                          const maxAllowed = effectiveIsFreeTier ? FREE_MAX_DURATION_SEC : 1800;
+                          setTargetDurationSec(
+                            Math.max(5, Math.min(maxAllowed, Number(e.target.value) || 5))
+                          );
                         }}
                         disabled={isRunning}
                         className="min-h-[40px] w-full rounded-xl border border-stone-200 dark:border-slate-700/80 bg-stone-50 dark:bg-[#111722] px-3 py-2 font-mono text-xs tabular-nums text-stone-900 dark:text-slate-100 focus:border-amber-500 focus:outline-none"
@@ -3235,9 +3434,13 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                           : `Narrator AI Voice (${PRO_DIRECTOR_VOICE_OPTIONS.length} Voices)`}
                       </span>
                       <span className="text-[10px] text-stone-500 dark:text-slate-400">
-                        {uiLang === 'my'
-                          ? `Free (API Key မလို) ${freeDirectorVoiceCount} · Studio Pro ${proDirectorVoiceCount}`
-                          : `${freeDirectorVoiceCount} Free (No Key) · ${proDirectorVoiceCount} Studio Pro`}
+                        {effectiveIsFreeTier
+                          ? uiLang === 'my'
+                            ? `Free ${freeDirectorVoiceCount} (Unlocked) · Studio Pro 🔒 Paid`
+                            : `${freeDirectorVoiceCount} Free · Studio Pro 🔒 Paid`
+                          : uiLang === 'my'
+                            ? `Free (API Key မလို) ${freeDirectorVoiceCount} · Studio Pro ${proDirectorVoiceCount}`
+                            : `${freeDirectorVoiceCount} Free (No Key) · ${proDirectorVoiceCount} Studio Pro`}
                       </span>
                     </div>
                     <div className="flex items-stretch gap-2">
@@ -3249,6 +3452,17 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                           options={voiceOptions}
                           openUpward
                           onChange={(val) => {
+                            if (effectiveIsFreeTier) {
+                              const picked = PRO_DIRECTOR_VOICE_OPTIONS.find((v) => v.id === val);
+                              if (!picked || picked.tier !== 'free') {
+                                setVoicePreviewError(
+                                  uiLang === 'my'
+                                    ? 'Studio Pro အသံများသည် Paid Mode တွင်သာ အသုံးပြုနိုင်ပါသည်။'
+                                    : 'Studio Pro voices require Paid Mode.'
+                                );
+                                return;
+                              }
+                            }
                             if (voicePreviewAudioRef.current) {
                               voicePreviewAudioRef.current.pause();
                               setIsPlayingVoicePreview(false);
@@ -3675,42 +3889,49 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                           key: 'hd',
                           label: 'FHD 1080p',
                           checked: outputHD,
+                          locked: effectiveIsFreeTier,
                           toggle: () => setOutputHD((v) => !v)
                         },
                         {
                           key: 'zoom',
                           label: uiLang === 'my' ? 'Zoom 1.07x ချဲ့ရန်' : 'Subtle Zoom 1.07x',
                           checked: zoomEffect,
+                          locked: effectiveIsFreeTier,
                           toggle: () => setZoomEffect((v) => !v)
                         },
                         {
                           key: 'mirror',
                           label: uiLang === 'my' ? 'ဘယ်ညာလှန် (Mirror)' : 'Mirror Flip',
                           checked: mirrorEffect,
+                          locked: false,
                           toggle: () => setMirrorEffect((v) => !v)
                         },
                         {
                           key: 'crop',
                           label: uiLang === 'my' ? 'ဘေးသားဖြတ် (Crop 4%)' : 'Edge Crop 4%',
                           checked: cropEffect,
+                          locked: false,
                           toggle: () => setCropEffect((v) => !v)
                         },
                         {
                           key: 'grain',
                           label: uiLang === 'my' ? 'Film Grain ထည့်ရန်' : 'Film Grain',
                           checked: grainEffect,
+                          locked: false,
                           toggle: () => setGrainEffect((v) => !v)
                         },
                         {
                           key: 'color',
                           label: uiLang === 'my' ? 'အရောင်ပြောင်း (Color Shift)' : 'Color Shift',
                           checked: colorShiftEnabled,
+                          locked: false,
                           toggle: () => setColorShiftEnabled((v) => !v)
                         },
                         {
                           key: 'blur',
                           label: uiLang === 'my' ? 'Watermark ဝါးရန် (Blur)' : 'Watermark Blur',
                           checked: blurWatermark,
+                          locked: false,
                           toggle: () => {
                             setBlurWatermark((prev) => {
                               const next = !prev;
@@ -3726,27 +3947,37 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                           role="switch"
                           aria-checked={eff.checked}
                           data-testid={`director-effect-${eff.key}`}
-                          disabled={isRunning}
+                          disabled={isRunning || eff.locked}
                           onClick={() => {
+                            if (eff.locked) return;
                             playUiSound('select');
                             eff.toggle();
                           }}
-                          className={`flex min-h-[40px] items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition-colors cursor-pointer ${
-                            eff.checked
-                              ? 'border-amber-500/70 bg-amber-500/12 text-amber-800 dark:text-amber-300'
-                              : 'border-stone-200 dark:border-slate-700/80 bg-stone-50 dark:bg-[#111722] text-stone-700 dark:text-slate-300 hover:border-stone-300 dark:hover:border-slate-600'
+                          className={`flex min-h-[40px] items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition-colors ${
+                            eff.locked
+                              ? 'border-stone-200 dark:border-slate-800 bg-stone-100/70 dark:bg-[#111722]/60 text-stone-400 dark:text-slate-500 opacity-60 cursor-not-allowed'
+                              : eff.checked
+                                ? 'cursor-pointer border-amber-500/70 bg-amber-500/12 text-amber-800 dark:text-amber-300'
+                                : 'cursor-pointer border-stone-200 dark:border-slate-700/80 bg-stone-50 dark:bg-[#111722] text-stone-700 dark:text-slate-300 hover:border-stone-300 dark:hover:border-slate-600'
                           }`}
                         >
                           <span className="truncate">{eff.label}</span>
-                          <span
-                            className={`flex size-4 shrink-0 items-center justify-center rounded-full border ${
-                              eff.checked
-                                ? 'border-amber-500 bg-amber-500 text-slate-950'
-                                : 'border-stone-400 dark:border-slate-600'
-                            }`}
-                          >
-                            {eff.checked && <Check className="size-2.5 stroke-[3]" />}
-                          </span>
+                          {eff.locked ? (
+                            <span className="inline-flex shrink-0 items-center gap-0.5 text-[10px] font-bold text-amber-600 dark:text-amber-400">
+                              <Lock className="size-3" />
+                              <span>Paid</span>
+                            </span>
+                          ) : (
+                            <span
+                              className={`flex size-4 shrink-0 items-center justify-center rounded-full border ${
+                                eff.checked
+                                  ? 'border-amber-500 bg-amber-500 text-slate-950'
+                                  : 'border-stone-400 dark:border-slate-600'
+                              }`}
+                            >
+                              {eff.checked && <Check className="size-2.5 stroke-[3]" />}
+                            </span>
+                          )}
                         </button>
                       ))}
                     </div>
@@ -3938,10 +4169,17 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                         </span>
                       </span>
                       <span className="flex items-center gap-2">
-                        {(watermarkText.enabled || brandLogo.enabled) && (
-                          <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-600 dark:text-amber-400">
-                            ON
+                        {effectiveIsFreeTier ? (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-600 dark:text-amber-400">
+                            <Lock className="size-2.5" />
+                            <span>Paid</span>
                           </span>
+                        ) : (
+                          (watermarkText.enabled || brandLogo.enabled) && (
+                            <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-600 dark:text-amber-400">
+                              ON
+                            </span>
+                          )
                         )}
                         <ChevronDown
                           className={`size-4 text-stone-400 transition-transform ${brandSectionOpen ? 'rotate-180' : ''}`}
@@ -3960,21 +4198,22 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                             <span className="text-[11px] font-semibold text-stone-700 dark:text-slate-200">
                               {uiLang === 'my' ? 'Channel စာသား Watermark' : 'Channel Watermark Text'}
                             </span>
-                            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-semibold">
+                            <label className={`inline-flex items-center gap-1.5 text-[11px] font-semibold ${effectiveIsFreeTier ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
                               <input
                                 type="checkbox"
                                 data-testid="director-wm-text-toggle"
                                 checked={watermarkText.enabled}
-                                disabled={isRunning}
-                                onChange={(e) =>
+                                disabled={isRunning || effectiveIsFreeTier}
+                                onChange={(e) => {
+                                  if (effectiveIsFreeTier) return;
                                   setWatermarkText((prev) => ({
                                     ...prev,
                                     enabled: e.target.checked
-                                  }))
-                                }
+                                  }));
+                                }}
                                 className="size-4 accent-amber-500"
                               />
-                              <span>{watermarkText.enabled ? 'ON' : 'OFF'}</span>
+                              <span>{effectiveIsFreeTier ? '🔒 Paid' : watermarkText.enabled ? 'ON' : 'OFF'}</span>
                             </label>
                           </div>
 
@@ -4076,18 +4315,19 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                                 {uiLang === 'my' ? 'Logo အဝိုင်းထည့်ရန်' : 'Circular Brand Logo'}
                               </span>
                             </span>
-                            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-semibold">
+                            <label className={`inline-flex items-center gap-1.5 text-[11px] font-semibold ${effectiveIsFreeTier ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
                               <input
                                 type="checkbox"
                                 data-testid="director-brand-logo-toggle"
                                 checked={brandLogo.enabled}
-                                disabled={isRunning}
-                                onChange={(e) =>
-                                  setBrandLogo((prev) => ({ ...prev, enabled: e.target.checked }))
-                                }
+                                disabled={isRunning || effectiveIsFreeTier}
+                                onChange={(e) => {
+                                  if (effectiveIsFreeTier) return;
+                                  setBrandLogo((prev) => ({ ...prev, enabled: e.target.checked }));
+                                }}
                                 className="size-4 accent-amber-500"
                               />
-                              <span>{brandLogo.enabled ? 'ON' : 'OFF'}</span>
+                              <span>{effectiveIsFreeTier ? '🔒 Paid' : brandLogo.enabled ? 'ON' : 'OFF'}</span>
                             </label>
                           </div>
 
@@ -4242,7 +4482,7 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                       <div className="mt-2.5" data-testid="director-timed-overlays-panel">
                         <CopyrightTimedOverlaysPanel
                           uiLang={uiLang}
-                          isFreeTier={false}
+                          isFreeTier={effectiveIsFreeTier}
                           videoDuration={effectiveSourceDurationSec}
                           currentTimeSec={previewCurrentTimeSec}
                           editConfig={liveEditConfig}
@@ -4290,10 +4530,11 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                       value={subtitleLanguage}
                       options={languageOptions}
                       onChange={(val) => {
+                        if (effectiveIsFreeTier) return;
                         userCustomizedSubtitleLangRef.current = true;
                         setSubtitleLanguage(val);
                       }}
-                      disabled={isRunning || !subtitlesEnabled}
+                      disabled={isRunning || !subtitlesEnabled || effectiveIsFreeTier}
                     />
                     {subtitleLanguage !== targetLanguage && (
                       <p className="mt-1 text-[10.5px] text-teal-600 dark:text-teal-400">
@@ -4471,20 +4712,24 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                       >
                         {BURMESE_FONT_STYLES.map((font) => {
                           const active = subtitleFontStyle === font.id;
+                          const fontLocked = effectiveIsFreeTier && font.id !== FREE_BURMESE_FONT_ID;
                           return (
                             <button
                               key={font.id}
                               type="button"
                               data-testid={`director-font-${font.id}`}
-                              disabled={isRunning || !subtitlesEnabled}
+                              disabled={isRunning || !subtitlesEnabled || fontLocked}
                               onClick={() => {
+                                if (fontLocked) return;
                                 playUiSound('select');
                                 setSubtitleFontStyle(font.id);
                               }}
-                              className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition-colors cursor-pointer disabled:opacity-40 ${
-                                active
-                                  ? 'border-amber-500 bg-amber-500/15 text-amber-800 dark:text-amber-200'
-                                  : 'border-stone-200 dark:border-slate-700/80 bg-stone-50 dark:bg-[#111722] text-stone-700 dark:text-slate-200 hover:border-stone-300 dark:hover:border-slate-600'
+                              className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition-colors disabled:opacity-40 ${
+                                fontLocked
+                                  ? 'cursor-not-allowed border-stone-200 dark:border-slate-800 bg-stone-100/70 dark:bg-[#111722]/60 text-stone-400 dark:text-slate-500'
+                                  : active
+                                    ? 'cursor-pointer border-amber-500 bg-amber-500/15 text-amber-800 dark:text-amber-200'
+                                    : 'cursor-pointer border-stone-200 dark:border-slate-700/80 bg-stone-50 dark:bg-[#111722] text-stone-700 dark:text-slate-200 hover:border-stone-300 dark:hover:border-slate-600'
                               }`}
                             >
                               <span
@@ -4493,7 +4738,15 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                               >
                                 မြန်မာစာတန်း ဖောင့်အလှ
                               </span>
-                              <span className="w-full truncate text-[10px] opacity-70">{font.shortName}</span>
+                              <span className="flex w-full items-center justify-between gap-1 truncate text-[10px] opacity-75">
+                                <span className="truncate">{font.shortName}</span>
+                                {fontLocked && (
+                                  <span className="inline-flex shrink-0 items-center gap-0.5 text-amber-600 dark:text-amber-400">
+                                    <Lock className="size-2.5" />
+                                    <span>Paid</span>
+                                  </span>
+                                )}
+                              </span>
                             </button>
                           );
                         })}
@@ -4765,7 +5018,9 @@ export const OriginalRecapAutoFlowView: React.FC<OriginalRecapAutoFlowViewProps>
                             <span className="block size-4 rounded-full border border-stone-300 dark:border-slate-700" />
                           )}
                         </span>
-                        <span className="truncate text-xs">{shortLabel}</span>
+                        <span className="truncate text-xs">
+                          {isActive && stage.detail ? stage.detail : shortLabel}
+                        </span>
                       </div>
                       <span className="shrink-0 font-mono text-[11px] tabular-nums opacity-70">
                         {isDone ? '✓' : isActive ? '...' : `${stage.step}`}

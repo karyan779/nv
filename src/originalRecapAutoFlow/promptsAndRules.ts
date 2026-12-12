@@ -1,5 +1,8 @@
 import {
   VOICE_OPTIONS,
+  FREE_BURMESE_FONT_ID,
+  FREE_MAX_DURATION_SEC,
+  isVoiceAllowedInMode,
   resolveSubtitleFontMeta,
   resolveBurmeseFontMeta,
   computeAssSubtitleFontSize,
@@ -4549,3 +4552,48 @@ export function buildSubtitleAssText(
 
   return [...header, ...events, ''].join('\n');
 }
+
+export function sanitizeOriginalRecapInputForTier(
+  input: OriginalRecapInput,
+  isFreeTier: boolean
+): OriginalRecapInput {
+  if (!isFreeTier) return input;
+  const rawVoice = (input.voiceId || 'male') as VoiceGender;
+  const safeVoiceId = isVoiceAllowedInMode(rawVoice, true) ? rawVoice : 'male';
+  const safeTargetLength: TargetLength =
+    input.targetLength === 'Short' ? 'Short' : input.targetLength === 'Original' ? 'Original' : 'Medium';
+  const safeDurationSec =
+    typeof input.targetDurationSec === 'number' && Number.isFinite(input.targetDurationSec)
+      ? Math.max(30, Math.min(FREE_MAX_DURATION_SEC, Math.round(input.targetDurationSec)))
+      : undefined;
+
+  const cleanEdit = input.editSettings
+    ? {
+        ...input.editSettings,
+        outputHD: false,
+        zoom: false,
+        subtitleFontStyle: FREE_BURMESE_FONT_ID,
+        watermarkText: input.editSettings.watermarkText
+          ? { ...input.editSettings.watermarkText, enabled: false, text: '' }
+          : undefined,
+        brandLogo: input.editSettings.brandLogo
+          ? { ...input.editSettings.brandLogo, enabled: false, dataUrl: undefined }
+          : undefined,
+        timedBlurs: [],
+        timedTexts: []
+      }
+    : undefined;
+
+  return {
+    ...input,
+    targetLanguage: 'Burmese',
+    subtitleLanguage: 'Burmese',
+    targetLength: safeTargetLength,
+    targetDurationSec: safeDurationSec,
+    voiceId: safeVoiceId,
+    watermarkImagePath: undefined,
+    seriesContinuity: undefined,
+    editSettings: cleanEdit
+  };
+}
+
